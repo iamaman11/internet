@@ -268,7 +268,11 @@ fn read_backup(dir: &Path) -> Result<(Route, Route, tun::Settings), &'static str
 
 fn backup_verify(dir: &Path) -> Result<Value, &'static str> {
     let (desktop, wsl, saved) = read_backup(dir)?;
-    let exact_paths = saved.applications.iter().filter(|a| a.contains('\\')).count();
+    let exact_paths = saved
+        .applications
+        .iter()
+        .filter(|a| a.contains('\\'))
+        .count();
     Ok(json!({"ok":true,"schema":"internet-settings-v2",
         "desktop":desktop.tag(),"wsl":wsl.tag(),
         "applications":saved.applications.len(),
@@ -284,7 +288,11 @@ fn restore(dir: &Path) -> Result<Value, &'static str> {
         return Err("RESTORE_REQUIRES_STOP");
     }
     let (desktop, wsl, saved) = read_backup(dir)?;
-    let exact_paths = saved.applications.iter().filter(|a| a.contains('\\')).count();
+    let exact_paths = saved
+        .applications
+        .iter()
+        .filter(|a| a.contains('\\'))
+        .count();
     let path = config::installed();
     let tun_path = tun::path();
     let original = config::read(&path)?;
