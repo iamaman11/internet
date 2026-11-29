@@ -65,7 +65,7 @@ fn menu_uses_one_column_and_explains_full_tun_scope() {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     let first_menu = stdout.split("Choice: ").next().unwrap();
-    for number in 1..=8 {
+    for number in 1..=9 {
         let prefix = format!(" {:>2}. ", number);
         assert_eq!(
             first_menu
@@ -100,6 +100,23 @@ fn menu_uses_one_column_and_explains_full_tun_scope() {
     );
     assert!(normalized.contains("1. Select for current Windows route (DIRECT VM / WARP)"));
     assert!(normalized.contains("3. Enter a full EXE path"));
+}
+
+#[test]
+fn backup_menu_is_simple_and_has_no_implicit_action() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_internet"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"9\n0\n0\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Backup / Restore settings (Vault separate)"));
+    assert!(text.contains("Settings only; existing Secret Vault is transferred separately."));
+    assert!(text.contains("Restoring never starts sing-box or TUN."));
+    assert!(!text.contains("Operation exit="));
 }
 
 #[test]

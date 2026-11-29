@@ -2,13 +2,14 @@
 [CmdletBinding()]
 param(
     [string]$PackagePath,
-    [string]$ReleaseTag = 'v0.2.6'
+    [string]$ReleaseTag = 'latest'
 )
 $ErrorActionPreference = 'Stop'
 $root = 'C:\internet'
 $marker = Join-Path $root '.internet-owned'
 $owner = 'iamaman11/internet:s2-windows-x64'
-$files = @('internet.exe','sing-box.exe','windows/menu.ps1',
+$files = @('internet.exe','sing-box.exe','windows/menu.ps1','windows/restore.ps1',
+           'settings/internet-settings.json',
            'windows/configure_from_vault.py','windows/proxies.py','vm/tools/render_runtime.py')
 $stage = Join-Path $env:TEMP ('internet-install-' + [guid]::NewGuid().ToString('N'))
 $backups = @()
@@ -68,8 +69,15 @@ try {
         throw 'INSTALL_TEMP_VOLUME_MISMATCH'
     }
     if (-not $PackagePath) {
+        if ($ReleaseTag -cnotmatch '^(latest|v[0-9]+\.[0-9]+\.[0-9]+)$') {
+            throw 'RELEASE_TAG_INVALID'
+        }
         $PackagePath = Join-Path $stage 'internet-windows-x64.zip'
-        $uri = "https://github.com/iamaman11/internet/releases/download/$ReleaseTag/internet-windows-x64.zip"
+        $uri = if ($ReleaseTag -ceq 'latest') {
+            'https://github.com/iamaman11/internet/releases/latest/download/internet-windows-x64.zip'
+        } else {
+            "https://github.com/iamaman11/internet/releases/download/$ReleaseTag/internet-windows-x64.zip"
+        }
         # Windows 11 provides native curl.exe. This is the only online
         # transport, with an explicit deadline and exit-code readback.
         # Keep the existing package manifest/hash validation below.

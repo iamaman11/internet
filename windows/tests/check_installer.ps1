@@ -45,6 +45,42 @@ try {
         throw 'INSTALL_TASK_SCOPE_INVALID'
     }
     'OWNED_NATIVE_TASK_READY=PASS'
+    $bundledSettings=Join-Path $root 'settings'
+    if (-not (Test-Path -LiteralPath (Join-Path $bundledSettings 'internet-settings.json') -PathType Leaf)) {
+        throw 'CANONICAL_SETTINGS_NOT_PACKAGED'
+    }
+    $bundledCheck = & $exe backup verify $bundledSettings --json | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $bundledCheck.ok -ne $true -or
+        $bundledCheck.contains_secrets -ne $false -or
+        $bundledCheck.network_mutation -cne 'NONE') {
+        throw 'CANONICAL_SETTINGS_PRE_VAULT_VERIFICATION_FAILED'
+    }
+    'GITHUB_CANONICAL_SETTINGS_BUNDLED=PASS'
+    $failed=$false
+    try {
+        & ./windows/restore.ps1 -VmIpv4 'not-an-ip' | Out-Null
+    } catch {
+        if ($_.Exception.Message -cne 'RESTORE_VM_IPV4_INVALID') { throw }
+        $failed=$true
+    }
+    if (-not $failed -or (Test-Path -LiteralPath (Join-Path $root 'config/sing-box.json'))) {
+        throw 'DEFAULT_GITHUB_RESTORE_PREFLIGHT_MUTATED_STATE'
+    }
+    'DEFAULT_GITHUB_RESTORE_NO_NETWORK=PASS'
+    if (-not (Test-Path -LiteralPath (Join-Path $root 'windows/restore.ps1') -PathType Leaf)) {
+        throw 'RESTORE_ENTRYPOINT_NOT_PACKAGED'
+    }
+    $failed=$false
+    try {
+        & ./windows/restore.ps1 -SettingsDirectory (Join-Path $stage 'missing') -VmIpv4 '8.8.8.8' | Out-Null
+    } catch {
+        if ($_.Exception.Message -cne 'RESTORE_SETTINGS_DIRECTORY_NOT_FOUND') { throw }
+        $failed=$true
+    }
+    if (-not $failed -or (Test-Path -LiteralPath (Join-Path $root 'config/sing-box.json'))) {
+        throw 'RESTORE_MISSING_SETTINGS_MUTATED_FRESH_INSTALL'
+    }
+    'RESTORE_ENTRYPOINT_PRE_VAULT_NEGATIVE=PASS'
     $baseline=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
     $again=@(& ./windows/install.ps1 -PackagePath $PackagePath)
     if($again -notcontains 'INSTALL_NOOP=PASS'){throw 'REINSTALL_NOT_NOOP'}
@@ -95,6 +131,24 @@ try {
     # Real stopped-restore test only on disposable CI Windows with fake auth.
     & python (Join-Path $PSScriptRoot 'check_restore.py')
     if ($LASTEXITCODE -ne 0) { throw 'U2_STOPPED_RESTORE_CI_FAILED' }
+    $settings=Join-Path $stage 'existing-config-fixture'
+    & $exe backup export $settings --json | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'RESTORE_SETTINGS_EXPORT_FAILED' }
+    $beforeConfig=(Get-FileHash -LiteralPath (Join-Path $root 'config/sing-box.json') -Algorithm SHA256).Hash
+    $beforeTun=(Get-FileHash -LiteralPath (Join-Path $root 'config/tun.json') -Algorithm SHA256).Hash
+    $failed=$false
+    try {
+        & ./windows/restore.ps1 -SettingsDirectory $settings -VmIpv4 '8.8.8.8' | Out-Null
+    } catch {
+        if ($_.Exception.Message -cne 'RESTORE_CONFIG_ALREADY_PRESENT_USE_NATIVE_RESTORE') { throw }
+        $failed=$true
+    }
+    if (-not $failed -or
+        (Get-FileHash -LiteralPath (Join-Path $root 'config/sing-box.json') -Algorithm SHA256).Hash -cne $beforeConfig -or
+        (Get-FileHash -LiteralPath (Join-Path $root 'config/tun.json') -Algorithm SHA256).Hash -cne $beforeTun) {
+        throw 'RESTORE_EXISTING_CONFIG_MUTATED_STATE'
+    }
+    'RESTORE_ENTRYPOINT_EXISTING_CONFIG_NEGATIVE=PASS'
 
     # One ephemeral native sing-box process: local rule-set file watcher
     # really changes routing without restarting the process. No TUN/VM.

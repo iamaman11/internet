@@ -1,0 +1,37 @@
+{
+  "schema": "internet-settings-v2",
+  "desktop": "direct-auto",
+  "wsl": "direct-auto",
+  "tun": {
+    "schema": "internet-tun-v1",
+    "managed_tun": true,
+    "selected_apps": true,
+    "applications": [
+      "b:\\alegria\\docker\\app\\resources\\com.docker.backend.exe",
+      "c:\\program files\\git\\cmd\\git-lfs.exe",
+      "c:\\program files\\git\\cmd\\git.exe",
+      "c:\\program files\\git\\ucrt64\\bin\\git-credential-manager.exe",
+      "c:\\program files\\git\\ucrt64\\bin\\git-lfs.exe",
+      "c:\\program files\\git\\ucrt64\\libexec\\git-core\\git-remote-https.exe",
+      "c:\\program files\\github cli\\gh.exe",
+      "c:\\program files\\google\\chrome\\application\\chrome.exe",
+      "c:\\program files\\powershell\\7\\pwsh.exe",
+      "c:\\program files\\windowsadminmcp\\client\\tunnel-client-runtime.exe",
+      "c:\\program files\\windowsapps\\openai.codex_26.1120.5083.0_x64__2p2nqsd0c76g0\\app\\chatgpt.exe",
+      "c:\\program files\\windowsapps\\openai.codex_26.1120.6357.0_x64__2p2nqsd0c76g0\\app\\chatgpt.exe",
+      "c:\\users\\bose\\appdata\\local\\openai\\codex\\bin\\05cc0fd428644ef6\\codex.exe",
+      "c:\\users\\bose\\appdata\\local\\openai\\codex\\bin\\1cb21d4ee104a51c\\codex.exe",
+      "c:\\users\\bose\\appdata\\local\\programs\\kameleo\\kameleo.engine.exe",
+      "c:\\users\\bose\\appdata\\local\\programs\\kameleo\\kameleo.exe",
+      "c:\\users\\bose\\appdata\\local\\programs\\kameleo\\proxy.exe",
+      "c:\\users\\bose\\appdata\\local\\programs\\kameleo\\pw-bridge.exe",
+      "c:\\users\\bose\\appdata\\local\\windowsadminmcp\\client\\tunnel-client-runtime.exe",
+      "c:\\users\\bose\\appdata\\roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe",
+      "c:\\users\\bose\\downloads\\rufus-4.16.exe",
+      "c:\\windows\\system32\\windowspowershell\\v1.0\\powershell.exe",
+      "v:\\temp\\temp2\\client\\qbittorrent.exe"
+    ]
+  },
+  "contains_secrets": false,
+  "note": "Settings only; copy full WSL secret-vault root with vault/ and keys/ separately."
+}
