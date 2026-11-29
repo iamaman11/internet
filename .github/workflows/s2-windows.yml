@@ -9,6 +9,7 @@ on:
     paths:
       - 'Cargo.*'
       - 'src/**'
+      - 'settings/**'
       - 'windows/**'
       - '.github/workflows/s2-windows.yml'
 

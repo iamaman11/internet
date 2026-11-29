@@ -2,7 +2,7 @@
 # transferred separately. Only the Rust CLI owns native configuration/state.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$SettingsDirectory,
+    [string]$SettingsDirectory = 'C:\internet\settings',
     [Parameter(Mandatory)][string]$VmIpv4,
     [string]$VaultCli = '/home/bose/projects/secret-vault/bin/secret-vault',
     [string]$WslDistribution = 'Ubuntu'

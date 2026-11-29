@@ -45,6 +45,28 @@ try {
         throw 'INSTALL_TASK_SCOPE_INVALID'
     }
     'OWNED_NATIVE_TASK_READY=PASS'
+    $bundledSettings=Join-Path $root 'settings'
+    if (-not (Test-Path -LiteralPath (Join-Path $bundledSettings 'internet-settings.json') -PathType Leaf)) {
+        throw 'CANONICAL_SETTINGS_NOT_PACKAGED'
+    }
+    $bundledCheck = & $exe backup verify $bundledSettings --json | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $bundledCheck.ok -ne $true -or
+        $bundledCheck.contains_secrets -ne $false -or
+        $bundledCheck.network_mutation -cne 'NONE') {
+        throw 'CANONICAL_SETTINGS_PRE_VAULT_VERIFICATION_FAILED'
+    }
+    'GITHUB_CANONICAL_SETTINGS_BUNDLED=PASS'
+    $failed=$false
+    try {
+        & ./windows/restore.ps1 -VmIpv4 'not-an-ip' | Out-Null
+    } catch {
+        if ($_.Exception.Message -cne 'RESTORE_VM_IPV4_INVALID') { throw }
+        $failed=$true
+    }
+    if (-not $failed -or (Test-Path -LiteralPath (Join-Path $root 'config/sing-box.json'))) {
+        throw 'DEFAULT_GITHUB_RESTORE_PREFLIGHT_MUTATED_STATE'
+    }
+    'DEFAULT_GITHUB_RESTORE_NO_NETWORK=PASS'
     if (-not (Test-Path -LiteralPath (Join-Path $root 'windows/restore.ps1') -PathType Leaf)) {
         throw 'RESTORE_ENTRYPOINT_NOT_PACKAGED'
     }
