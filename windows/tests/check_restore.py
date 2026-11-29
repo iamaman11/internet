@@ -64,6 +64,25 @@ def backup(folder, value):
 def main():
     check(CLI.is_file() and NATIVE.is_file() and not CONFIG.exists(),
           "NOT_CLEAN_INSTALL")
+    # Settings verification must work on a fresh Windows host before Vault,
+    # native configuration, WSL or any network process exists.
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"],
+                                     prefix="internet-preflight-") as temp:
+        preflight = Path(temp) / "settings"
+        backup(preflight, {"schema": "internet-settings-v2",
+                           "desktop": "direct-auto", "wsl": "warp-auto",
+                           "tun": {"schema": "internet-tun-v1", "managed_tun": True,
+                                   "selected_apps": True, "applications": ["codex.exe"]},
+                           "contains_secrets": False, "note": "Vault transferred separately"})
+        checked = cmd("backup", "verify", str(preflight))
+        check(checked["managed_tun_saved"] is True
+              and checked["managed_tun_will_start"] is False
+              and checked["network_mutation"] == "NONE"
+              and checked["vault"] == "TRANSFER_SEPARATELY"
+              and not CONFIG.exists(), "FRESH_BACKUP_VERIFY_MUTATED_STATE")
+        cmd("restore", str(preflight), fail="CONFIG_NOT_CONFIGURED")
+        check(not CONFIG.exists(), "PRE_VAULT_RESTORE_CREATED_CONFIG")
+        print("U2_FRESH_WINDOWS_PREFLIGHT_NO_VAULT=PASS", flush=True)
     # Fixture secrets never leave the disposable CI host.
     native = build(generate(), "8.8.8.8")
     cmd("configure", "--stdin", data=json.dumps(native).encode())
@@ -86,6 +105,11 @@ def main():
               and original["tun"]["applications"] == ["codex.exe"]
               and original["tun"]["selected_apps"] is True, "BACKUP_INCOMPLETE")
         print("U2_COMPLETE_SETTINGS_EXPORT=PASS", flush=True)
+        checked = cmd("backup", "verify", str(good))
+        check(checked["applications"] == 1
+              and checked["contains_secrets"] is False
+              and checked["exact_paths_to_review"] == 0,
+              "BACKUP_VERIFY_INCORRECT")
 
         cmd("route", "direct-vless")
         cmd("wsl", "route", "warp-auto")
@@ -106,7 +130,14 @@ def main():
             else:
                 backup(path, value)
             cmd("restore", str(path), fail=reason)
+            cmd("backup", "verify", str(path), fail=reason)
             check(before == hashes(), "INVALID_BACKUP_MUTATED_STATE")
+        too_large = root / "too-large"
+        too_large.mkdir()
+        (too_large / "internet-settings.json").write_bytes(b" " * 65537)
+        cmd("backup", "verify", str(too_large), fail="BACKUP_TOO_LARGE")
+        cmd("restore", str(too_large), fail="BACKUP_TOO_LARGE")
+        check(before == hashes(), "OVERSIZED_BACKUP_MUTATED_STATE")
         print("U2_INVALID_BACKUPS_NOOP=PASS", flush=True)
 
         result = cmd("restore", str(good))

@@ -248,13 +248,43 @@ fn parse_backup(b: &Value) -> Result<(Route, Route, tun::Settings), &'static str
     tun::validate_backup(&settings).map_err(|_| "BACKUP_TUN_INVALID")?;
     Ok((desktop, wsl, settings))
 }
+
+/// A transported settings file is public configuration, not an executable or
+/// a credential container. Validate it before any Vault or network operation.
+fn read_backup(dir: &Path) -> Result<(Route, Route, tun::Settings), &'static str> {
+    let file = dir.join("internet-settings.json");
+    let meta = fs::symlink_metadata(&file).map_err(|_| "BACKUP_NOT_FOUND")?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("BACKUP_NOT_REGULAR_FILE");
+    }
+    // This schema holds two selectors and up to 32 EXE identities, not blobs.
+    if meta.len() > 65536 {
+        return Err("BACKUP_TOO_LARGE");
+    }
+    let bytes = fs::read(&file).map_err(|_| "BACKUP_READ_FAILED")?;
+    let b: Value = serde_json::from_slice(&bytes).map_err(|_| "BACKUP_JSON_INVALID")?;
+    parse_backup(&b)
+}
+
+fn backup_verify(dir: &Path) -> Result<Value, &'static str> {
+    let (desktop, wsl, saved) = read_backup(dir)?;
+    let exact_paths = saved.applications.iter().filter(|a| a.contains('\\')).count();
+    Ok(json!({"ok":true,"schema":"internet-settings-v2",
+        "desktop":desktop.tag(),"wsl":wsl.tag(),
+        "applications":saved.applications.len(),
+        "exact_paths_to_review":exact_paths,
+        "managed_tun_saved":saved.managed_tun,
+        "managed_tun_will_start":false,
+        "contains_secrets":false,"vault":"TRANSFER_SEPARATELY",
+        "network_mutation":"NONE",
+        "next_action":"Restore your existing Vault separately, configure native sing-box, then internet restore <directory>"}))
+}
 fn restore(dir: &Path) -> Result<Value, &'static str> {
     if lifecycle::is_running()? {
         return Err("RESTORE_REQUIRES_STOP");
     }
-    let bytes = fs::read(dir.join("internet-settings.json")).map_err(|_| "BACKUP_NOT_FOUND")?;
-    let b: Value = serde_json::from_slice(&bytes).map_err(|_| "BACKUP_JSON_INVALID")?;
-    let (desktop, wsl, saved) = parse_backup(&b)?;
+    let (desktop, wsl, saved) = read_backup(dir)?;
+    let exact_paths = saved.applications.iter().filter(|a| a.contains('\\')).count();
     let path = config::installed();
     let tun_path = tun::path();
     let original = config::read(&path)?;
@@ -288,6 +318,7 @@ fn restore(dir: &Path) -> Result<Value, &'static str> {
     }
     Ok(json!({"ok":true,"restored":"windows_wsl_and_selected_apps",
         "managed_tun_saved":saved.managed_tun,"managed_tun_restored":false,
+        "exact_paths_to_review":exact_paths,
         "tun_activation":"REQUIRES_EXPLICIT_USER_ACTION",
         "contains_secrets":false,"vault_included":false,
         "next_action":"Restore full Secret Vault separately; start and verify proxy-only first; use internet tun on explicitly if needed"}))
@@ -387,12 +418,13 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
             .map(|_| json!({"ok":true,"owner":"Windows Task Scheduler","observed":"running"})),
         ("configure", ["configure", "--stdin"]) => configure_stdin(),
         ("backup", ["backup", "export", path]) => backup_export(Path::new(path)),
+        ("backup", ["backup", "verify", path]) => backup_verify(Path::new(path)),
         ("restore", ["restore", path]) => restore(Path::new(path)),
         ("help", _) | ("--help", _) => Ok(
             json!({"version":env!("CARGO_PKG_VERSION"),"commands":["status [--deep]","tree","inspect <id>","diagnose [id]",
             "route <direct-auto|direct-hysteria2|direct-vless|warp-auto|warp-hysteria2|warp-vless>",
             "wsl route <same>","wsl tun <on|off|status|diagnose>","wsl tun dns setup (one-time native Ubuntu setup)","wsl sync (offline attach)","start","stop","restart","configure --stdin",
-            "backup export <external-directory>","restore <external-directory>",
+            "backup export <external-directory>","backup verify <directory>","restore <external-directory>",
              "windows-mode <normal|selected|all|status>",
              "tun <status|on|off>","selected-apps <status|on|off|add EXE|remove EXE>",
             "app <list|running|status|EXE vm|EXE direct|diagnose EXE>",
@@ -487,6 +519,14 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                         "Native restart recovery failed; inspect existing sing-box task, config, Windows TUN and MCP before any further network change"
                     } else if code == "TASK_RESTART_CONFIG_OWNER_CONFLICT" {
                         "Windows configuration changed during restart; do not overwrite concurrent changes; inspect local owner and task"
+                    } else if code == "BACKUP_NOT_FOUND" || code == "BACKUP_READ_FAILED" {
+                        "Select a directory containing internet-settings.json; no Vault credentials belong in this backup"
+                    } else if code.starts_with("BACKUP_") {
+                        "Backup invalid; use internet backup verify <directory> before restoring. No network changes were requested"
+                    } else if code == "RESTORE_REQUIRES_STOP" {
+                        "Restore needs a stopped INTERNET-SingBox; stop only with a safe independent control path"
+                    } else if code == "CONFIG_NOT_CONFIGURED" && command == "restore" {
+                        "Restore the existing Vault separately, configure native sing-box, then run internet restore <directory>"
                     } else { "internet help" }}),
                 json_mode,
             );
@@ -810,6 +850,34 @@ fn menu_diagnose() -> Option<Vec<String>> {
         }
     }
 }
+fn menu_backup() -> Option<Vec<String>> {
+    println!();
+    println!("=== BACKUP / RESTORE SETTINGS ===");
+    println!("Settings only; existing Secret Vault is transferred separately.");
+    println!("Restoring never starts sing-box or TUN.");
+    println!("1. Export settings (new destination directory)");
+    println!("2. Verify an existing settings backup (read-only)");
+    println!("3. Restore settings (Vault configured; sing-box stopped)");
+    println!("0. Back (Enter = back)");
+    let action = read_choice("Action: ")?;
+    let prefix: &[&str] = match action.as_str() {
+        "1" => &["backup", "export"],
+        "2" => &["backup", "verify"],
+        "3" => &["restore"],
+        "0" | "" => return Some(vec![]),
+        _ => {
+            println!("Unknown backup option; no operation executed.");
+            return Some(vec![]);
+        }
+    };
+    let folder = read_choice("Settings directory (0 = back): ")?;
+    if folder == "0" || folder.is_empty() {
+        return Some(vec![]);
+    }
+    let mut command = prefix.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    command.push(folder);
+    Some(command)
+}
 fn menu_app_action(exe: &str) -> Option<Vec<String>> {
     println!();
     println!("Application: {exe}");
@@ -981,6 +1049,7 @@ fn menu() -> i32 {
         println!("  6. Proxy settings and tests");
         println!("  7. Status (local native readback)");
         println!("  8. Diagnose (choose Windows / WSL / proxies / full infrastructure)");
+        println!("  9. Backup / Restore settings (Vault separate)");
         println!("  0. Exit (Enter = refresh)");
         let Some(choice) = read_choice("Choice: ") else {
             return 0;
@@ -1011,6 +1080,7 @@ fn menu() -> i32 {
             "6" => menu_proxies(),
             "7" => Some(vec!["status".into()]),
             "8" => menu_diagnose(),
+            "9" => menu_backup(),
             _ => {
                 println!("Unknown choice.");
                 continue;
@@ -1184,6 +1254,33 @@ mod u2_backup_tests {
         assert!(parse_backup(&b).is_ok());
         b["tun"]["new_unowned_field"] = json!(true);
         assert_eq!(parse_backup(&b).unwrap_err(), "BACKUP_TUN_INVALID");
+    }
+
+    #[test]
+    fn transported_backup_is_checked_before_vault_or_native_config() {
+        let base = std::env::temp_dir().join(format!(
+            "internet-backup-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&base).unwrap();
+        let file = base.join("internet-settings.json");
+        let s = list_change(&Settings::default(), true, r"c:\apps\tool.exe").unwrap();
+        std::fs::write(&file, snapshot(&s).to_string()).unwrap();
+        let checked = backup_verify(&base).unwrap();
+        assert_eq!(checked["ok"], true);
+        assert_eq!(checked["exact_paths_to_review"], 1);
+        assert_eq!(checked["network_mutation"], "NONE");
+        assert_eq!(checked["vault"], "TRANSFER_SEPARATELY");
+        assert_eq!(checked["managed_tun_will_start"], false);
+        std::fs::write(&file, vec![b' '; 65537]).unwrap();
+        assert_eq!(read_backup(&base).unwrap_err(), "BACKUP_TOO_LARGE");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(read_backup(&base).unwrap_err(), "BACKUP_NOT_FOUND");
+        std::fs::remove_dir(&base).unwrap();
     }
 }
 
