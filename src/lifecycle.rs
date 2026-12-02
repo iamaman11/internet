@@ -28,7 +28,7 @@ fn task_state_running(state: i32) -> Result<bool, &'static str> {
 
 /// Windows startup requires only the native managed task and the Desktop
 /// selector. WSL selector health is diagnosed independently, never a
-/// prerequisite for a usable Windows TUN or MCP connection.
+/// prerequisite for a usable Windows TUN.
 #[cfg(any(windows, test))]
 fn windows_start_gate(
     task_running: bool,
@@ -196,10 +196,8 @@ catch { exit 6 }
         if selector::runtime_selected(Target::Desktop)? != configured {
             return Err("RECOVERY_DESKTOP_SELECTOR_DRIFT");
         }
-        // Do not mutate while remote control is using the same TUN; a shared
-        // destination IP does not prove control path independence.
-        tun::recovery_control_independent()
-            .map_err(|_| "RECOVERY_CONTROL_INDEPENDENCE_UNPROVEN")?;
+        // Generic selected-app quiescence protects active TCP sessions.
+        // INTERNET does not own any remote management transport.
         tun::recovery_selected_apps_quiescent()
     }
 
@@ -230,7 +228,7 @@ catch { exit 6 }
             return Ok(
                 json!({"ok":true,"changed":false,"eligible_for_one_recovery":eligible,
                 "pre_https_reason":proof.reason,"pre_https_verdict":format!("{:?}",proof.verdict).to_uppercase(),
-                "control":"INDEPENDENT_PHYSICAL_ROUTE_READBACK",
+                "selected_tcp":"QUIESCENT_AT_PREFLIGHT",
                 "task":"OWNED_RUNNING","tun":"CONFIGURED_UP",
                 "autonomous_interface_event":"UNSUPPORTED_NOT_PROVEN",
                 "next_action":if eligible {"internet recover (explicit one-shot restart, may interrupt TUN traffic)"}
@@ -266,7 +264,7 @@ catch { exit 6 }
         Ok(json!({"ok":true,"changed":true,"restart_attempts":1,
             "pre_https_reason":proof.reason,"post_https_reason":post.reason,
             "http":"HTTPS_200","egress":"EXPECTED_VM_IPV4_CONFIRMED",
-            "tun":"CONFIGURED_UP","control":"INDEPENDENT_PHYSICAL_ROUTE_READBACK",
+            "tun":"CONFIGURED_UP","selected_tcp":"QUIESCENT_AT_PREFLIGHT",
             "autonomous_interface_event":"UNSUPPORTED_NOT_PROVEN",
             "scope":"native_desktop_proxy_ipv4_https_only_not_per_app_dns_udp_ipv6",
             "next_action":"Run independent Chrome/other-app physical HTTPS tests; record acceptance in #8"}))

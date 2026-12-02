@@ -323,7 +323,7 @@ fn require_fresh_path(path: &Path) -> Result<(), &'static str> {
 }
 
 fn restored_native(original: &Value, desktop: Route, wsl: Route) -> Result<Value, &'static str> {
-    let base = tun::render_native(original, &tun::Settings::default(), &[])?;
+    let base = tun::render_native(original, &tun::Settings::default())?;
     let next = config::with_selected(
         &config::with_selected(&base, Target::Desktop, desktop)?,
         Target::Wsl,
@@ -546,7 +546,7 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
              "tun <status|on|off>","selected-apps <status|on|off|add EXE|remove EXE>",
             "app <list|running|status|EXE vm|EXE direct|diagnose EXE>",
             "proxies <list|test|credentials>"],
-             "note":"S4 native TUN has control-IP exclusion; selected-apps bypass is DIRECT outbound, not kernel bypass"}),
+             "note":"Native TUN excludes its upstream VM IP; selected-apps bypass is DIRECT outbound, not kernel bypass"}),
         ),
         _ => Err("COMMAND_INVALID"),
     };
@@ -575,7 +575,7 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
             emit(
                 &json!({"ok":false,"reason_code":code,
                     "next_action": if code=="APP_TUN_OFF_ENABLE_EXPLICITLY" {
-                        "internet tun on (changes Windows routes; verify independent control)"
+                        "internet tun on (changes Windows routes; may interrupt connections)"
                     } else if code=="APP_DIRECT_REQUIRES_SELECTED_APPS" {
                         "internet selected-apps on (changes routing for other applications)"
                     } else if code == "APP_EXECUTABLE_AMBIGUOUS_USE_PATH"
@@ -587,8 +587,6 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                         "Windows works without WSL; repair Ubuntu before internet wsl sync"
                     } else if code == "WSL_LISTENER_NATIVE_CHECK_FAILED" {
                         "Check Windows interface ownership; internet diagnose windows/wsl-selector"
-                    } else if code == "TUN_CONTROL_ROUTE_NOT_DIRECT" {
-                        "MCP uses the managed TUN; unsafe restart refused. ALL/SELECTED use native hot rules; NORMAL requires an independently safe control path"
                     } else if code == "TUN_HOT_ROLLBACK_UNCONFIRMED" {
                         "Inspect installed sing-box, native rule-set, saved mode and selector before another route change"
                     } else if code == "TUN_HOT_CHANGE_ROLLED_BACK" {
@@ -609,7 +607,7 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                         "Native DNS provisioning failed; inspect Ubuntu DNS and WSL configuration without switching Windows routes"
                     } else if code == "WSL_WG_ENDPOINT_NOT_CONFIGURED"
                         || code == "WSL_TUN_ENDPOINT_RECONFIGURATION_REQUIRED" {
-                        "WSL Windows WireGuard endpoint is absent or its peer differs; Windows sing-box/TUN/MCP unchanged. Inspect exact endpoint and configure separately, then retry WSL ON"
+                        "WSL Windows WireGuard endpoint is absent or its peer differs; Windows sing-box/TUN unchanged. Inspect exact endpoint and configure separately, then retry WSL ON"
                     } else if code == "WSL_TUN_GUEST_OWNER_CONFLICT" {
                         "Inspect Ubuntu interface, rules and DNS; do not remove unidentified resources"
                     } else if code == "WSL_BOOT_RESTORE_IN_PROGRESS" {
@@ -617,7 +615,7 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                     } else if code == "WSL_BOOT_OWNER_CONFLICT" || code == "WSL_BOOT_HOOK_NOT_READY" {
                         "Foreign or invalid Ubuntu /etc/wsl.conf boot command; inspect exact owner without overwriting it"
                     } else if code.starts_with("WSL_BOOT_") {
-                        "Inspect internet wsl tun status and Ubuntu boot owner; Windows TUN, Task and WindowsAdminMCP were not restarted"
+                        "Inspect internet wsl tun status and Ubuntu boot owner; Windows TUN and Task were not restarted"
                     } else if code == "WSL_WG_FIREWALL_OWNER_CONFLICT" {
                         "INTERNET-WSL-WG-43913: rule identity or WSL interface ownership conflicts. Check exact rule and current vEthernet (WSL) adapter; no broad firewall change"
                     } else if code == "WSL_WG_FIREWALL_RECONFIGURATION_REQUIRED" {
@@ -634,14 +632,12 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                         "INTERNET-SingBox: Task Scheduler did not report a running owned process after start; inspect exact task and native sing-box process"
                     } else if code == "CONFIG_ACCESS_DENIED" {
                         "Run the same command in an elevated terminal; do not change C:\\internet\\config permissions"
-                    } else if code == "RECOVERY_CONTROL_INDEPENDENCE_UNPROVEN" {
-                        "Recovery refused: WindowsAdminMCP physical control route not independently verified; inspect control without stopping sing-box"
                     } else if code == "RECOVERY_OTHER_SELECTED_TCP_ACTIVE" {
-                        "Recovery refused: selected Windows applications have active TCP connections; preserve live ChatGPT/Codex/other sessions and retry only when safely idle"
+                        "Recovery refused: selected Windows applications have active TCP connections; preserve live application sessions and retry only when safely idle"
                     } else if code == "RECOVERY_APP_IDENTITY_AMBIGUOUS" || code == "RECOVERY_APP_INVENTORY_ACCESS_DENIED" {
                         "Recovery refused: exact application/socket ownership is ambiguous or permission-limited; rerun elevated read-only inspection"
                     } else if code == "RECOVERY_ALL_MODE_IS_NOT_QUIESCENT" {
-                        "Recovery refused in ALL mode: other traffic may be active; do not interrupt arbitrary apps or remote control"
+                        "Recovery refused in ALL mode: other traffic may be active; do not interrupt arbitrary apps"
                     } else if code == "RECOVERY_MANUAL_STOP_HONORED" {
                         "The owned task is not running; deliberate STOP is honored and recover will not activate it"
                     } else if code == "RECOVERY_TUN_NATIVE_DRIFT" || code == "RECOVERY_DESKTOP_SELECTOR_DRIFT" {
@@ -653,7 +649,7 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                     } else if code == "RECOVERY_ALREADY_RUNNING_OR_INTERRUPTED" {
                         "A recovery.inprogress guard exists in owned config; inspect prior recovery before removing it manually"
                     } else if code.starts_with("RECOVERY_") {
-                        "Recovery is unconfirmed or was refused; inspect owned Task, TUN, independent MCP, native config and real HTTPS before another explicit attempt"
+                        "Recovery is unconfirmed or was refused; inspect owned Task, TUN, native config and real HTTPS before another explicit attempt"
                     } else if code == "CONFIG_NOT_CONFIGURED" {
                         "Native configuration was not found; verify the installed release and provision using the supported configure command"
                     } else if code == "CONFIG_JSON_INVALID" || code == "CONFIG_READ_FAILED" {
@@ -669,9 +665,9 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                     } else if code == "SING_BOX_SELECTOR_READBACK_INVALID" {
                         "INTERNET-SingBox Desktop selector responded without a valid selected route; inspect the owned sing-box config and Clash API"
                     } else if code == "TASK_RESTART_RECOVERED" {
-                        "Original Windows sing-box config restarted healthy after initial failure; verify Windows TUN, MCP and real HTTPS egress"
+                        "Original Windows sing-box config restarted healthy after initial failure; verify Windows TUN and real HTTPS egress"
                     } else if code == "TASK_RESTART_RECOVERY_UNCONFIRMED" {
-                        "Native restart recovery failed; inspect existing sing-box task, config, Windows TUN and MCP before any further network change"
+                        "Native restart recovery failed; inspect existing sing-box task, config, Windows TUN before any further network change"
                     } else if code == "TASK_RESTART_CONFIG_OWNER_CONFLICT" {
                         "Windows configuration changed during restart; do not overwrite concurrent changes; inspect local owner and task"
                     } else if code == "BACKUP_NOT_FOUND" || code == "BACKUP_READ_FAILED" {
@@ -683,7 +679,7 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                     } else if code == "RESTORE_FRESH_STATE_ALREADY_PRESENT" || code == "RESTORE_PARTIAL_UNKNOWN" {
                         "Inspect existing configuration and TUN state; do not repeat fresh restore"
                     } else if code == "RESTORE_REQUIRES_STOP" {
-                        "Restore needs a stopped INTERNET-SingBox; stop only with a safe independent control path"
+                        "Restore needs a stopped INTERNET-SingBox; stopping may interrupt connections"
                     } else if code == "CONFIG_NOT_CONFIGURED" && command == "restore" {
                         "Restore the existing Vault separately, configure native sing-box, then run internet restore <directory>"
                     } else { "internet help" }}),
@@ -701,7 +697,6 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                 || code == "CONFIG_ACCESS_DENIED"
                 || code == "CONFIG_READ_FAILED"
                 || code == "SING_BOX_API_UNREACHABLE"
-                || code == "S4_INDEPENDENT_CONTROL_NOT_VERIFIED"
                 || code == "TUN_STATE_INTERRUPTED"
             {
                 3
@@ -964,10 +959,10 @@ fn menu_windows() -> Option<Vec<String>> {
     println!();
     println!("=== WINDOWS INTERNET MODE ===");
     println!("Active TUN: ALL / SELECTED uses native rule reload; no sing-box restart.");
-    println!("NORMAL needs a safe control path before stopping the existing TUN.");
+    println!("NORMAL stops TUN and may interrupt existing connections.");
     println!("Saved mode: {}", windows_mode_label(state.as_ref()));
     println!("Selected Windows route: {current}; saved applications: {count}");
-    println!("1. ALL Windows TUN-captured traffic -> VM (DIRECT; control IP exclusions)");
+    println!("1. ALL Windows TUN-captured traffic -> VM (DIRECT; upstream VM IP excluded)");
     println!("2. SELECTED applications ({count}) -> current Windows route");
     println!("3. NORMAL Windows internet (TUN OFF; explicit proxies still available)");
     println!("0. Back (Enter = back; route in main menu item 3)");
@@ -1230,11 +1225,11 @@ fn menu() -> i32 {
             "4" => menu_wsl(&mut session),
             "5" => {
                 println!("1. Start managed sing-box (safe if already running)");
-                println!("2. Stop sing-box (interrupts TUN and may disconnect MCP)");
-                println!("3. Restart sing-box (interrupts connections and may disconnect MCP)");
+                println!("2. Stop sing-box (interrupts TUN and active connections)");
+                println!("3. Restart sing-box (interrupts active connections)");
                 println!("4. Inspect guarded recovery eligibility (read-only)");
                 println!(
-                    "5. Recover once only if native ownership, HTTPS fault and independent control are verified"
+                    "5. Recover once only if native ownership, HTTPS fault and selected TCP quiescence are verified"
                 );
                 println!("0. Back (Enter = back)");
                 read_choice("Action: ").map(|v| match v.as_str() {

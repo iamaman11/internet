@@ -41,8 +41,8 @@ try {
     }
     if (-not $failed -or (Test-Path -LiteralPath $root)) { throw 'INVALID_RELEASE_VERSION_MUTATED_STATE' }
     $packageHash=(Get-FileHash -LiteralPath $PackagePath -Algorithm SHA256).Hash
-    $initial=@(& ./windows/install.ps1 -PackagePath $PackagePath -ReleaseTag 'v0.2.8' -ExpectedSha256 $packageHash)
-    if ($initial -notcontains 'INSTALL_VERSION=0.2.8' -or
+    $initial=@(& ./windows/install.ps1 -PackagePath $PackagePath -ReleaseTag 'v0.2.9' -ExpectedSha256 $packageHash)
+    if ($initial -notcontains 'INSTALL_VERSION=0.2.9' -or
         $initial -notcontains 'INSTALL_CONFIGURATION=NOT_CONFIGURED' -or
         $initial -notcontains 'INSTALL_NETWORK_MUTATION=NONE') {
         throw 'CLEAN_INSTALL_RECEIPT_INVALID'
