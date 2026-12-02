@@ -430,8 +430,10 @@ fn verify_fresh_restore(dir: &Path, vm_ip: &str) -> Result<Value, &'static str> 
         .iter()
         .filter(|a| a.contains('\\'))
         .count();
-    Ok(json!({"ok":true,"managed_tun_restored":false,"native_check":"PASS",
-        "network_mutation":"NONE","exact_paths_to_review":exact_paths}))
+    Ok(
+        json!({"ok":true,"managed_tun_restored":false,"native_check":"PASS",
+        "network_mutation":"NONE","exact_paths_to_review":exact_paths}),
+    )
 }
 
 fn execute(args: &[String], json_mode: bool) -> i32 {
