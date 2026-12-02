@@ -44,10 +44,14 @@ user-visible log. It is necessary to verify `miu.alegria.by` TLS and all
 ## Native auth renderer (v0.2.8 development)
 
 The native Rust CLI now accepts the existing strict `internet-vm-auth-v1`
-record on protected stdin via `configure --auth-stdin <verified-public-ipv4>`.
+record on protected stdin via
+`restore <directory> --auth-stdin <verified-public-ipv4>`.
 This is an internal trusted-child boundary, not a manual secret export step.
-It derives only Reality public keys using a pinned standard Curve25519 library,
-validates the address, and calls the existing native configuration owner.
+It validates the saved settings first, requires the existing native Task to be
+disabled and no previous configuration, derives only Reality public keys using
+a pinned standard Curve25519 library, validates the address, and restores both
+configuration and selected apps with TUN inactive using the existing owners.
+An interrupted or repeated fresh restore is explicitly refused.
 The disposable Windows package CI compares the whole installed config with the
 previous Python reference using ephemeral fixture auth. The Windows Vault
 invocation contract is still unverified; this renderer alone does **not**

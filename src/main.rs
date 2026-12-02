@@ -154,10 +154,7 @@ fn apply_route(target: Target, raw: &str) -> Result<Value, &'static str> {
               "runtime_confirmed":running,"next_action":if running {"internet diagnose"} else {"internet start"}}),
     )
 }
-fn configure_stdin(auth_vm_ipv4: Option<&str>) -> Result<Value, &'static str> {
-    if lifecycle::is_running()? {
-        return Err("CONFIGURE_REQUIRES_STOP");
-    }
+fn read_config_stdin() -> Result<Vec<u8>, &'static str> {
     const MAX_INPUT: usize = 512 * 1024;
     let mut input = Vec::new();
     io::stdin()
@@ -167,12 +164,12 @@ fn configure_stdin(auth_vm_ipv4: Option<&str>) -> Result<Value, &'static str> {
     if input.len() > MAX_INPUT {
         return Err("CONFIG_STDIN_TOO_LARGE");
     }
-    let c: Value = match auth_vm_ipv4 {
-        Some(ip) => internet::auth::render(&input, ip)?,
-        None => serde_json::from_slice(&input).map_err(|_| "CONFIG_JSON_INVALID")?,
-    };
-    config::validate(&c)?;
-    let native = serde_json::to_vec(&c).map_err(|_| "CONFIG_SERIALIZE_FAILED")?;
+    Ok(input)
+}
+
+fn persist_native_config(c: &Value) -> Result<(), &'static str> {
+    config::validate(c)?;
+    let native = serde_json::to_vec(c).map_err(|_| "CONFIG_SERIALIZE_FAILED")?;
     let path = config::installed();
     let dir = path.parent().ok_or("CONFIG_PATH_INVALID")?;
     config::protect_private_directory(dir)?;
@@ -192,10 +189,20 @@ fn configure_stdin(auth_vm_ipv4: Option<&str>) -> Result<Value, &'static str> {
     let result = lifecycle::native_check(&temporary);
     let _ = fs::remove_file(&temporary);
     result?;
-    config::write_checked(&path, &c)?;
-    if config::read(&path).is_err() {
+    config::write_checked(&path, c)?;
+    if config::read(&path)? != *c {
         return Err("CONFIG_READBACK_FAILED");
     }
+    Ok(())
+}
+
+fn configure_stdin() -> Result<Value, &'static str> {
+    if lifecycle::is_running()? {
+        return Err("CONFIGURE_REQUIRES_STOP");
+    }
+    let input = read_config_stdin()?;
+    let c: Value = serde_json::from_slice(&input).map_err(|_| "CONFIG_JSON_INVALID")?;
+    persist_native_config(&c)?;
     Ok(
         json!({"ok":true,"native_check":"PASS","source":"vault-trusted-stdin","config":"installed","next_action":"internet start"}),
     )
@@ -307,7 +314,31 @@ fn backup_verify(dir: &Path) -> Result<Value, &'static str> {
         "network_mutation":"NONE",
         "next_action":"Restore your existing Vault separately, configure native sing-box, then internet restore <directory>"}))
 }
-fn restore(dir: &Path) -> Result<Value, &'static str> {
+fn require_fresh_path(path: &Path) -> Result<(), &'static str> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err("RESTORE_FRESH_STATE_ALREADY_PRESENT"),
+        Err(_) => Err("RESTORE_FRESH_STATE_UNVERIFIED"),
+    }
+}
+
+fn restored_native(original: &Value, desktop: Route, wsl: Route) -> Result<Value, &'static str> {
+    let base = tun::render_native(original, &tun::Settings::default(), &[])?;
+    let next = config::with_selected(
+        &config::with_selected(&base, Target::Desktop, desktop)?,
+        Target::Wsl,
+        wsl,
+    )?;
+    if next["inbounds"].as_array().is_none_or(|a| a.len() != 2) {
+        return Err("RESTORE_NATIVE_TUN_NOT_OFF");
+    }
+    Ok(next)
+}
+
+/// Internal trusted-child entry point. The Vault transport is not owned here.
+/// A fresh restore checks the whole snapshot before consuming auth and never
+/// enables the native task or TUN. Partial disk effects are reported, not replayed.
+fn restore(dir: &Path, auth_vm_ipv4: Option<&str>) -> Result<Value, &'static str> {
     if lifecycle::is_running()? {
         return Err("RESTORE_REQUIRES_STOP");
     }
@@ -319,41 +350,61 @@ fn restore(dir: &Path) -> Result<Value, &'static str> {
         .count();
     let path = config::installed();
     let tun_path = tun::path();
-    let original = config::read(&path)?;
-    let old_tun = tun::read_at(&tun_path)?;
-    let off = tun::Settings::default();
-    let base = tun::render_native(&original, &off, &[])?;
-    let next = config::with_selected(
-        &config::with_selected(&base, Target::Desktop, desktop)?,
-        Target::Wsl,
-        wsl,
-    )?;
-    // No actual TUN activation can occur here, including if saved was ON.
-    if next["inbounds"].as_array().is_some_and(|a| a.len() != 2) {
-        return Err("RESTORE_NATIVE_TUN_NOT_OFF");
-    }
-    config::write_checked(&path, &next)?;
-    if let Err(code) = tun::restore_inactive_at(&tun_path, &saved) {
-        let config_rolled_back = config::write_checked(&path, &original).is_ok()
-            && config::read(&path).is_ok_and(|c| c == original);
-        // A prior active TUN cannot be faithfully rolled back with a
-        // no-activation restore operation: report uncertainty, not success.
-        let tun_rolled_back =
-            !old_tun.managed_tun && tun::restore_inactive_at(&tun_path, &old_tun).is_ok();
-        if !config_rolled_back || !tun_rolled_back {
-            return Err("RESTORE_PARTIAL_UNKNOWN");
+    let next = if let Some(ip) = auth_vm_ipv4 {
+        lifecycle::require_fresh_restore_task()?;
+        require_fresh_path(&path)?;
+        require_fresh_path(&tun_path)?;
+        require_fresh_path(&path.with_file_name("sing-box.incoming.json"))?;
+        require_fresh_path(&path.with_file_name("sing-box.previous.json"))?;
+        require_fresh_path(&path.with_file_name("sing-box.check.json"))?;
+        tun::read_at(&tun_path)?;
+        let input = read_config_stdin()?;
+        let native = internet::auth::render(&input, ip)?;
+        let next = restored_native(&native, desktop, wsl)?;
+        // Recheck the disabled task and fresh state after reading the pipe.
+        lifecycle::require_fresh_restore_task()?;
+        require_fresh_path(&path)?;
+        require_fresh_path(&tun_path)?;
+        persist_native_config(&next)?;
+        tun::restore_inactive_at(&tun_path, &saved).map_err(|_| "RESTORE_PARTIAL_UNKNOWN")?;
+        next
+    } else {
+        let original = config::read(&path)?;
+        let old_tun = tun::read_at(&tun_path)?;
+        let next = restored_native(&original, desktop, wsl)?;
+        config::write_checked(&path, &next)?;
+        if let Err(code) = tun::restore_inactive_at(&tun_path, &saved) {
+            let config_rolled_back = config::write_checked(&path, &original).is_ok()
+                && config::read(&path).is_ok_and(|c| c == original);
+            // Existing settings restore has its existing no-activation semantics.
+            let tun_rolled_back =
+                !old_tun.managed_tun && tun::restore_inactive_at(&tun_path, &old_tun).is_ok();
+            if !config_rolled_back || !tun_rolled_back {
+                return Err("RESTORE_PARTIAL_UNKNOWN");
+            }
+            return Err(code);
         }
-        return Err(code);
-    }
+        next
+    };
     if config::read(&path)? != next {
         return Err("RESTORE_READBACK_FAILED");
+    }
+    let mut expected = saved.clone();
+    expected.managed_tun = false;
+    if tun::read_at(&tun_path)? != expected {
+        return Err("RESTORE_TUN_READBACK_FAILED");
+    }
+    if auth_vm_ipv4.is_some() {
+        lifecycle::require_fresh_restore_task().map_err(|_| "RESTORE_PARTIAL_UNKNOWN")?;
     }
     Ok(json!({"ok":true,"restored":"windows_wsl_and_selected_apps",
         "managed_tun_saved":saved.managed_tun,"managed_tun_restored":false,
         "exact_paths_to_review":exact_paths,
         "tun_activation":"REQUIRES_EXPLICIT_USER_ACTION",
         "contains_secrets":false,"vault_included":false,
-        "next_action":"Restore full Secret Vault separately; start and verify proxy-only first; use internet tun on explicitly if needed"}))
+        "native_check":if auth_vm_ipv4.is_some() {"PASS"} else {"NOT_RUN"},
+        "network_mutation":"NONE",
+        "next_action":"Start and verify proxy-only first; use internet tun on explicitly if needed"}))
 }
 fn execute(args: &[String], json_mode: bool) -> i32 {
     let a: Vec<&str> = args
@@ -450,16 +501,16 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
             .map(|_| json!({"ok":true,"owner":"Windows Task Scheduler","observed":"stopped"})),
         ("restart", ["restart"]) => lifecycle::restart()
             .map(|_| json!({"ok":true,"owner":"Windows Task Scheduler","observed":"running"})),
-        ("configure", ["configure", "--stdin"]) => configure_stdin(None),
-        ("configure", ["configure", "--auth-stdin", ip]) => configure_stdin(Some(ip)),
+        ("configure", ["configure", "--stdin"]) => configure_stdin(),
         ("backup", ["backup", "export", path]) => backup_export(Path::new(path)),
         ("backup", ["backup", "verify", path]) => backup_verify(Path::new(path)),
-        ("restore", ["restore", path]) => restore(Path::new(path)),
+        ("restore", ["restore", path]) => restore(Path::new(path), None),
+        ("restore", ["restore", path, "--auth-stdin", ip]) => restore(Path::new(path), Some(ip)),
         ("help", _) | ("--help", _) => Ok(
             json!({"version":env!("CARGO_PKG_VERSION"),"commands":["status [--deep]","tree","inspect <id>","diagnose [id]",
             "route <direct-auto|direct-hysteria2|direct-vless|warp-auto|warp-hysteria2|warp-vless>",
-             "wsl route <same>","wsl tun <on|off|status|diagnose>","wsl tun dns setup (one-time native Ubuntu setup)","wsl sync (offline attach)","start","stop","restart","recover check (read-only)","recover (guarded one-shot restart)","configure --stdin","configure --auth-stdin <verified-public-ipv4>",
-            "backup export <external-directory>","backup verify <directory>","restore <external-directory>",
+             "wsl route <same>","wsl tun <on|off|status|diagnose>","wsl tun dns setup (one-time native Ubuntu setup)","wsl sync (offline attach)","start","stop","restart","recover check (read-only)","recover (guarded one-shot restart)","configure --stdin",
+            "backup export <external-directory>","backup verify <directory>","restore <external-directory>","restore <directory> --auth-stdin <verified-public-ipv4> (trusted child)",
              "windows-mode <normal|selected|all|status>",
              "tun <status|on|off>","selected-apps <status|on|off|add EXE|remove EXE>",
             "app <list|running|status|EXE vm|EXE direct|diagnose EXE>",
@@ -596,6 +647,10 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                         "Select a directory containing internet-settings.json; no Vault credentials belong in this backup"
                     } else if code.starts_with("BACKUP_") {
                         "Backup invalid; use internet backup verify <directory> before restoring. No network changes were requested"
+                    } else if code == "RESTORE_FRESH_TASK_NOT_DISABLED" {
+                        "Stop the owned Windows task explicitly before fresh restore"
+                    } else if code == "RESTORE_FRESH_STATE_ALREADY_PRESENT" || code == "RESTORE_PARTIAL_UNKNOWN" {
+                        "Inspect existing configuration and TUN state; do not repeat fresh restore"
                     } else if code == "RESTORE_REQUIRES_STOP" {
                         "Restore needs a stopped INTERNET-SingBox; stop only with a safe independent control path"
                     } else if code == "CONFIG_NOT_CONFIGURED" && command == "restore" {

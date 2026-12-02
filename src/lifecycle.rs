@@ -356,6 +356,18 @@ catch { exit 6 }
         let state = task_com_state()?.ok_or("TASK_NOT_INSTALLED")?;
         super::task_state_running(state)
     }
+    pub fn require_fresh_restore_task() -> Result<(), &'static str> {
+        if task_receipt()?.is_none() {
+            return Err("TASK_NOT_INSTALLED");
+        }
+        if task_com_state()? != Some(1) {
+            return Err("RESTORE_FRESH_TASK_NOT_DISABLED");
+        }
+        if other_processes()? {
+            return Err("FOREIGN_SING_BOX_PROCESS");
+        }
+        Ok(())
+    }
     pub fn native_check(path: &Path) -> Result<(), &'static str> {
         let o = Command::new(config::binary())
             .arg("check")
@@ -632,7 +644,9 @@ catch { exit 6 }
     }
 }
 #[cfg(windows)]
-pub use native::{is_running, native_check, recover, restart, start, stop, sync_wsl};
+pub use native::{
+    is_running, native_check, recover, require_fresh_restore_task, restart, start, stop, sync_wsl,
+};
 
 #[cfg(not(windows))]
 pub fn recover(_: bool) -> Result<serde_json::Value, &'static str> {
@@ -641,6 +655,10 @@ pub fn recover(_: bool) -> Result<serde_json::Value, &'static str> {
 
 #[cfg(not(windows))]
 pub fn is_running() -> Result<bool, &'static str> {
+    Err("WINDOWS_ONLY")
+}
+#[cfg(not(windows))]
+pub fn require_fresh_restore_task() -> Result<(), &'static str> {
     Err("WINDOWS_ONLY")
 }
 #[cfg(not(windows))]

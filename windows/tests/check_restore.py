@@ -86,22 +86,40 @@ def main():
     # Fixture secrets never leave the disposable CI host.
     auth = generate()
     native = build(auth, "8.8.8.8")
-    # Real native Rust renderer: compare the full installed config to the
-    # established Python reference using the SAME ephemeral fixture.
-    invalid = {**auth, "schema": "invalid"}
-    cmd("configure", "--auth-stdin", "8.8.8.8",
-        data=json.dumps(invalid).encode(), fail="AUTH_SCHEMA_INVALID")
-    check(not CONFIG.exists(), "INVALID_AUTH_CREATED_CONFIG")
-    cmd("configure", "--auth-stdin", "203.0.113.7",
-        data=json.dumps(auth).encode(), fail="VM_IPV4_INVALID")
-    check(not CONFIG.exists(), "INVALID_ENDPOINT_CREATED_CONFIG")
-    cmd("configure", "--auth-stdin", "8.8.8.8", data=json.dumps(auth).encode())
-    check(config() == native, "NATIVE_RENDERER_PARITY_FAILED")
-    print("U2_NATIVE_AUTH_RENDERER_PARITY=PASS", flush=True)
+    # A single native restore uses the same auth and settings in one operation.
+    # Python only provides disposable fixture data and an independent oracle.
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"],
+                                     prefix="internet-native-restore-") as temp:
+        path = Path(temp) / "settings"
+        backup(path, {"schema": "internet-settings-v2",
+                      "desktop": "direct-auto", "wsl": "direct-auto",
+                      "tun": {"schema": "internet-tun-v1", "managed_tun": True,
+                              "selected_apps": True, "applications": ["codex.exe"]},
+                      "contains_secrets": False, "note": "Fixture only"})
+        args = ("restore", str(path), "--auth-stdin")
+        invalid = {**auth, "schema": "invalid"}
+        cmd(*args, "8.8.8.8", data=json.dumps(invalid).encode(),
+            fail="AUTH_SCHEMA_INVALID")
+        check(not CONFIG.exists() and not TUN.exists(), "INVALID_AUTH_CREATED_STATE")
+        cmd(*args, "203.0.113.7", data=json.dumps(auth).encode(),
+            fail="VM_IPV4_INVALID")
+        check(not CONFIG.exists() and not TUN.exists(), "INVALID_ENDPOINT_CREATED_STATE")
+        result = cmd(*args, "8.8.8.8", data=json.dumps(auth).encode())
+        check(config() == native, "NATIVE_RENDERER_PARITY_FAILED")
+        check(result["managed_tun_saved"] is True
+              and result["managed_tun_restored"] is False
+              and result["network_mutation"] == "NONE"
+              and state()["applications"] == ["codex.exe"],
+              "NATIVE_FRESH_RESTORE_STATE_MISMATCH")
+        native_check()
+        before = hashes()
+        cmd(*args, "8.8.8.8", data=json.dumps(auth).encode(),
+            fail="RESTORE_FRESH_STATE_ALREADY_PRESENT")
+        check(before == hashes(), "REPEATED_FRESH_RESTORE_MUTATED_STATE")
+    print("U2_NATIVE_AUTH_RENDERER_PARITY_AND_FRESH_RESTORE=PASS", flush=True)
     check(routes() == ("direct-auto", "direct-auto"), "DEFAULT_ROUTES_INVALID")
     cmd("route", "warp-vless")
     cmd("wsl", "route", "direct-hysteria2")
-    cmd("selected-apps", "add", "codex.exe")
     cmd("selected-apps", "on")
     native_check()
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"],
