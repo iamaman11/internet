@@ -5,14 +5,18 @@ This is part of the existing S2 task in issue #16; no separate deployment plan.
 The only supported installation root is `C:\internet`. Windows sing-box runs
 under a single on-demand Task Scheduler task, `INTERNET-SingBox`. The Rust
 `internet.exe` is short-lived; it does not supervise the dataplane. Windows bootstrap
-registers the native task exactly once with SYSTEM identity and no triggers. The
+registers the native task exactly once with SYSTEM identity, disabled initially,
+with the existing native recovery trigger. The
 normal `internet start` only starts that pre-existing verified task: it never
 creates persistence, services or scheduler entries.
 
-The candidate workflow emits `internet-windows-x64.zip` plus
-`install.ps1`. With no explicit `-ReleaseTag`, the installer downloads the
-latest published **stable** Release (not an unmerged CI candidate); an explicit
-tag or an offline `-PackagePath` pins a particular artifact. The installer verifies every packaged file against
+The candidate workflow emits `internet-windows-x64.zip`, `install.ps1` and
+`release-receipt.json` (version, exact Git commit, CI run, both SHA-256 values).
+The v0.2.8 installer resolves a stable Release tag through GitHub, verifies the
+independently reported asset size and SHA-256 before extraction, and checks
+the manifest version/commit plus actual CLI version. An explicit tag pins
+the version. Offline `-PackagePath` may be paired with the independently
+obtained `-ExpectedSha256`. The installer verifies every packaged file against
 `manifest.json`, preserves `config/` and `state/`, refuses a foreign
 installation root, never changes WARP, firewall, DNS or routes, and registers the on-demand task without starting it automatically. The first command is
 `C:\internet\internet.exe status --json`. Without restored Vault configuration,
@@ -22,24 +26,28 @@ Once a release is published, run the official `install.ps1` with the
 same-tag GitHub Release or the offline `-PackagePath`. No Rust, Git or GitHub
 CLI is necessary on the target Windows.
 
-## Existing secret store, no new secret service
+## Existing native Vault, no new secret service
 
-With WSL Ubuntu and the **full** portable Secret Vault folder (including
-`vault/` and `keys/`) restored to its existing path, use the vault's
-`doctor`/`status`/`inspect`/`verify` before binding credentials.
-Before the Vault-backed configuration step, obtain the **current IPv4** by
-authenticated Vultr readback of the exact INTERNET VM UUID and supply it as
-INTERNET_VM_IPV4 to the trusted child. A missing/private/invalid IPv4 fails
-closed; no previous VM address is embedded in the renderer or Rust validator.
-The four native outbound endpoints must match one public IPv4. This input is
-configuration (not a secret), not a new discovery service or state store.
+Restore the existing native Vault at C:\vault using its supported full backup.
+The confirmed Windows CLI supports `doctor --json`, `inspect NAME --json` and
+`run-stdin --field value --json NAME -- COMMAND...`.
+The existing record internet.vm.dataplane-auth has field value, described metadata
+and resource identity 2639d7c9-89f1-4381-a8b2-e1c3c69ef0d6.
+The restore script verifies the local Vault and metadata card before requesting
+the selected field. Vault directly pipes it to the native Rust restore child.
+No credentials are exported to PowerShell, command arguments, or temporary files.
+The native Rust renderer validates the existing auth schema, derives Reality
+public keys and restores the two selectors and chosen apps with TUN inactive.
+The script independently verifies actual native configuration and Task state.
+No Python, Git, Rust or Ubuntu is required on the target Windows.
 
-The trusted child `windows/configure_from_vault.py` consumes the existing
-`internet.vm.dataplane-auth` record through `secret-vault run-file`;
-it hands native configuration via stdin directly to `internet.exe configure
---stdin`. Never display the generated native JSON or pipe it through a
-user-visible log. It is necessary to verify `miu.alegria.by` TLS and all
-12 selector routes physically after configuration.
+Before installation, obtain the current IPv4 by authenticated Vultr readback of
+the exact VM identity above; pass it as the non-secret VmIpv4 parameter. Do not
+reuse a historical IP or infer the provider identity from DNS. The actual
+native Vault child invocation and HTTPS egress remain physical acceptance
+checks. CI uses a separate disposable contract double (not distributed) to
+test the exact Vault argv, unavailable/locked/foreign record, false success,
+native child stdin and independent readback of all 23 canonical apps.
 
 ## Moving to a fresh Windows installation
 
@@ -71,31 +79,25 @@ recovery snapshot**, not continuous synchronization with the running machine.
 
 On the new Windows, as administrator:
 
-1. Download the official `install.ps1` and matching Release ZIP from GitHub,
-   or use `install.ps1 -PackagePath <verified-local-zip>` offline. Installation
-   leaves Windows TUN and the sing-box Task **inactive**.
-2. Restore your existing WSL Ubuntu/Secret Vault using its own supported
-   procedure, including `vault/` and `keys/`. Ensure its `doctor --json` reports
-   healthy. This is not done by INTERNET and requires your separately carried
-   Vault backup.
-3. Obtain the *current* public INTERNET VM IPv4 from an authenticated Vultr
-   readback of the exact VM identity; never infer it from a historical IP.
-4. Run the thin orchestration script from the verified installation; it uses
-   the GitHub-packaged settings automatically:
+1. Transfer the existing native C:\vault separately by its supported full
+   backup/restore procedure; check its doctor and metadata-only inspect.
+2. Obtain the current public VM IPv4 by authenticated Vultr readback.
+3. Download the official matching Release installer, run as administrator:
 
 ```powershell
-& 'C:\internet\windows\restore.ps1' -VmIpv4 '<current-VM-IPv4>'
+.\install.ps1 -ReleaseTag v0.2.8 -VmIpv4 '<verified-current-VM-IPv4>'
 ```
 
-The script verifies settings with the Rust CLI **before** invoking the Vault,
-then invokes the existing `secret-vault run-file --require-complete` with the
-trusted Python child, calls Rust `configure --stdin` and `restore`, and returns
-`INTERNET_RESTORE=PASS` only after the inactive settings readback. Credentials
-never enter PowerShell, CLI arguments, GitHub or the settings backup. For a
-Vault installed in another location, supply `-VaultCli <absolute-WSL-path>`;
-if the distro is not named `Ubuntu`, supply `-WslDistribution <name>`.
-To restore a newer externally saved snapshot instead of the GitHub-packaged
-one, use `-SettingsDirectory <directory>` explicitly.
+The single installer invocation verifies the package, installs the native
+binaries, and calls the packaged restore script with GitHub settings. No
+network process starts. For a previously installed but unconfigured host,
+the same command completes restore on the unchanged install. For offline
+installation supply -PackagePath and the independently verified -ExpectedSha256.
+A non-default existing native Vault executable can be specified by absolute
+-VaultCli. No additional Vault storage or encryption is introduced.
+An install without VmIpv4 deliberately installs files only, not a configured
+network. If restore fails, the verified installed files remain; inspect state
+before attempting further actions.
 
 Do not repeat the bootstrap blindly after an interrupted restore. If native
 configuration now exists, inspect it and continue with `internet restore`
@@ -129,3 +131,34 @@ Windows host, native Task Scheduler works after CLI exit, each route's egress
 and selectors are verified, repeat install NOOP, failed update rolls back,
 Vault-backed scoped restore succeeds, and OpenAI control stays connected.
 Actual clean Windows reinstall on a second host remains NOT_TESTED.
+
+## WSL WireGuard desired state after Ubuntu restart
+
+After updating the verified Windows `internet.exe`, a successful
+`internet wsl tun on` installs INTERNET's one-shot Ubuntu boot hook and saves
+`desired_state=ON` only **after** a real handshake, guest routes/DNS/IPv6
+readback and native HTTPS egress verification. Repeating ON against an already
+verified live tunnel also arms boot restoration, without rebuilding Windows.
+`internet wsl tun off` persists `desired_state=OFF` first; OFF survives a
+subsequent Ubuntu restart.
+
+Only the INTERNET-owned `[boot] command` entry in `/etc/wsl.conf` is added;
+an existing foreign boot command is a hard conflict, not overwritten. The
+boot hook invokes a detached, bounded **one-shot** Ubuntu process using the
+same native guest WireGuard implementation. It creates no new service,
+Windows Task Scheduler task, Windows sing-box, controller, or secret store.
+The current `systemd=true` and DNS policy are preserved.
+
+On cold Ubuntu boot the one-shot action reads the existing native Windows
+endpoint/peer and WSL selection without modifying them, verifies current NAT
+peer identity and DNS ownership, probes a real WireGuard handshake, applies
+only its owned Ubuntu routes, and requires IPv4 HTTPS (matching the configured
+VM address for DIRECT). Failures leave Ubuntu NAT unchanged, or roll back
+owned changes. No silent Windows restart, firewall change, WSL instance
+shutdown, or repeated background retry occurs. Check the separate saved
+state, actual live state and last boot result using `internet wsl tun status
+--json`; a saved ON alone is **not** a physical egress proof.
+
+Changes to the Linux boot policy take effect at the **next natural Ubuntu
+start**. Installing an EXE does not start or terminate Ubuntu. The first
+successful explicit ON with the updated EXE is the one-time hook enrollment.

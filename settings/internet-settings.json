@@ -33,5 +33,5 @@
     ]
   },
   "contains_secrets": false,
-  "note": "Settings only; copy full WSL secret-vault root with vault/ and keys/ separately."
+  "note": "Settings only; transfer the existing native C:\\vault separately using its supported full backup."
 }

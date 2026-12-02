@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tempfile
 
@@ -23,9 +24,21 @@ def check(value, code):
     if not value:
         raise AssertionError(code)
 
+def native_env():
+    # The fixture producer uses Python; installed children get native-only PATH.
+    env = os.environ.copy()
+    system = Path(env["SYSTEMROOT"]) / "System32"
+    env["PATH"] = os.pathsep.join(map(str, (system, system / "WindowsPowerShell" / "v1.0")))
+    for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
+        env.pop(name, None)
+    check(shutil.which("python.exe", path=env["PATH"]) is None,
+          "NATIVE_RESTORE_PYTHON_ON_PATH")
+    return env
+
+
 def cmd(*args, data=None, fail=None):
     r = subprocess.run([str(CLI), *args, "--json"], input=data,
-                       capture_output=True, timeout=35)
+                       capture_output=True, timeout=35, env=native_env())
     try:
         result = json.loads(r.stdout)
     except (UnicodeError, ValueError):
@@ -61,7 +74,50 @@ def backup(folder, value):
     folder.mkdir()
     (folder / "internet-settings.json").write_text(json.dumps(value), encoding="utf-8")
 
+def check_vault_install(temp, auth, native, package):
+    temp = Path(temp)
+    vault = temp / "vault-fixture.exe"
+    compiled = subprocess.run(
+        ["rustc", "--edition=2024", str(ROOT / "windows/tests/vault_contract_fixture.rs"),
+         "-o", str(vault)], capture_output=True, timeout=60)
+    check(compiled.returncode == 0, "VAULT_CONTRACT_FIXTURE_BUILD_FAILED")
+    (temp / "auth.json").write_text(json.dumps(auth), encoding="utf-8")
+    mode = temp / "mode.txt"
+    pwsh = shutil.which("pwsh.exe")
+    check(bool(pwsh), "CI_PWSH_MISSING")
+    args = [pwsh, "-NoProfile", "-NonInteractive", "-File",
+            str(ROOT / "windows/install.ps1"), "-PackagePath", str(package),
+            "-VmIpv4", "8.8.8.8", "-VaultCli", str(vault)]
+    for value, reason in [
+        ("doctor-fail", "RESTORE_VAULT_NOT_HEALTHY"),
+        ("foreign-card", "RESTORE_VAULT_CARD_MISMATCH"),
+        ("locked", "RESTORE_VAULT_CHILD_FAILED_INSPECT_STATE_BEFORE_RETRY"),
+        ("false-success", "RESTORE_NATIVE_READBACK_FAILED_INSPECT_STATE"),
+    ]:
+        mode.write_text(value, encoding="utf-8")
+        run = subprocess.run(args, capture_output=True, timeout=60, env=native_env())
+        check(run.returncode != 0 and reason.encode() in run.stderr,
+              "VAULT_INSTALL_NEGATIVE_FAILED:" + value)
+        check(not CONFIG.exists() and not TUN.exists(), "VAULT_FAILURE_CREATED_STATE")
+    mode.write_text("ok", encoding="utf-8")
+    run = subprocess.run(args, capture_output=True, timeout=60, env=native_env())
+    check(run.returncode == 0 and b"INTERNET_RESTORE=PASS" in run.stdout,
+          "VAULT_INSTALL_CONTRACT_FAILED")
+    bundled = ROOT / "settings/internet-settings.json"
+    expected = json.loads(bundled.read_text(encoding="utf-8"))
+    check(config() == native, "NATIVE_RENDERER_PARITY_FAILED")
+    check(len(expected["tun"]["applications"]) == 23
+          and state()["applications"] == expected["tun"]["applications"]
+          and state()["selected_apps"] == expected["tun"]["selected_apps"]
+          and not state()["managed_tun"], "CANONICAL_23_APPS_RESTORE_MISMATCH")
+    verified = cmd("restore", "verify", "C:/internet/settings", "8.8.8.8")
+    check(verified["native_check"] == "PASS", "VAULT_INSTALL_READBACK_FAILED")
+    print("U2_NATIVE_VAULT_CONTRACT_AND_23_APPS=PASS", flush=True)
+
+
 def main():
+    check(len(sys.argv) == 2, "TEST_PACKAGE_REQUIRED")
+    package = Path(sys.argv[1]).resolve()
     check(CLI.is_file() and NATIVE.is_file() and not CONFIG.exists(),
           "NOT_CLEAN_INSTALL")
     # Settings verification must work on a fresh Windows host before Vault,
@@ -84,12 +140,47 @@ def main():
         check(not CONFIG.exists(), "PRE_VAULT_RESTORE_CREATED_CONFIG")
         print("U2_FRESH_WINDOWS_PREFLIGHT_NO_VAULT=PASS", flush=True)
     # Fixture secrets never leave the disposable CI host.
-    native = build(generate(), "8.8.8.8")
-    cmd("configure", "--stdin", data=json.dumps(native).encode())
+    auth = generate()
+    native = build(auth, "8.8.8.8")
+    # A single native restore uses the same auth and settings in one operation.
+    # Python only provides disposable fixture data and an independent oracle.
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"],
+                                     prefix="internet-native-restore-") as temp:
+        path = Path(temp) / "settings"
+        backup(path, {"schema": "internet-settings-v2",
+                      "desktop": "direct-auto", "wsl": "direct-auto",
+                      "tun": {"schema": "internet-tun-v1", "managed_tun": True,
+                              "selected_apps": True, "applications": ["codex.exe"]},
+                      "contains_secrets": False, "note": "Fixture only"})
+        args = ("restore", str(path), "--auth-stdin")
+        invalid = {**auth, "schema": "invalid"}
+        cmd(*args, "8.8.8.8", data=json.dumps(invalid).encode(),
+            fail="AUTH_SCHEMA_INVALID")
+        check(not CONFIG.exists() and not TUN.exists(), "INVALID_AUTH_CREATED_STATE")
+        cmd(*args, "203.0.113.7", data=json.dumps(auth).encode(),
+            fail="VM_IPV4_INVALID")
+        check(not CONFIG.exists() and not TUN.exists(), "INVALID_ENDPOINT_CREATED_STATE")
+        check_vault_install(temp, auth, native, package)
+        # Existing settings restore remains independent of Vault.
+        result = cmd("restore", str(path))
+        checked = cmd("restore", "verify", str(path), "8.8.8.8")
+        check(checked["native_check"] == "PASS", "FRESH_RESTORE_READBACK_FAILED")
+        cmd("restore", "verify", str(path), "1.1.1.1", fail="RESTORE_NATIVE_READBACK_MISMATCH")
+        check(config() == native, "NATIVE_RENDERER_PARITY_FAILED")
+        check(result["managed_tun_saved"] is True
+              and result["managed_tun_restored"] is False
+              and result["network_mutation"] == "NONE"
+              and state()["applications"] == ["codex.exe"],
+              "NATIVE_FRESH_RESTORE_STATE_MISMATCH")
+        native_check()
+        before = hashes()
+        cmd(*args, "8.8.8.8", data=json.dumps(auth).encode(),
+            fail="RESTORE_FRESH_STATE_ALREADY_PRESENT")
+        check(before == hashes(), "REPEATED_FRESH_RESTORE_MUTATED_STATE")
+    print("U2_NATIVE_AUTH_RENDERER_PARITY_AND_FRESH_RESTORE=PASS", flush=True)
     check(routes() == ("direct-auto", "direct-auto"), "DEFAULT_ROUTES_INVALID")
     cmd("route", "warp-vless")
     cmd("wsl", "route", "direct-hysteria2")
-    cmd("selected-apps", "add", "codex.exe")
     cmd("selected-apps", "on")
     native_check()
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"],

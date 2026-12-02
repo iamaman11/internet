@@ -1,11 +1,9 @@
-# Restore INTERNET on a fresh Windows host after the existing WSL Vault was
-# transferred separately. Only the Rust CLI owns native configuration/state.
+# Native Windows Vault owns credentials; Rust owns all config and routing.
 [CmdletBinding()]
 param(
     [string]$SettingsDirectory = 'C:\internet\settings',
     [Parameter(Mandatory)][string]$VmIpv4,
-    [string]$VaultCli = '/home/bose/projects/secret-vault/bin/secret-vault',
-    [string]$WslDistribution = 'Ubuntu'
+    [string]$VaultCli = 'C:\vault\vault.exe'
 )
 $ErrorActionPreference = 'Stop'
 $exe = 'C:\internet\internet.exe'
@@ -19,10 +17,6 @@ if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or
 }
 if (-not (Test-Path -LiteralPath $SettingsDirectory -PathType Container)) {
     throw 'RESTORE_SETTINGS_DIRECTORY_NOT_FOUND'
-}
-if ($VaultCli -cnotmatch '^/[A-Za-z0-9_./-]+$' -or $VaultCli.Contains('..') -or
-    $WslDistribution -cnotmatch '^[A-Za-z0-9_.-]{1,64}$') {
-    throw 'RESTORE_VAULT_LOCATION_INVALID'
 }
 $address = $null
 if (-not [Net.IPAddress]::TryParse($VmIpv4, [ref]$address) -or
@@ -48,36 +42,50 @@ if (Test-Path -LiteralPath $config) {
     throw 'RESTORE_CONFIG_ALREADY_PRESENT_USE_NATIVE_RESTORE'
 }
 $task = Get-ScheduledTask -TaskName 'INTERNET-SingBox' -TaskPath '\' -ErrorAction Stop
-if ([string]$task.State -eq 'Running') { throw 'RESTORE_REQUIRES_STOP' }
-$wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
-if (-not (Test-Path -LiteralPath $wsl -PathType Leaf)) { throw 'RESTORE_WSL_NOT_INSTALLED' }
+if ([string]$task.State -ne 'Disabled') { throw 'RESTORE_REQUIRES_STOP' }
 
-# Vault remains its own owner and was restored independently by the operator.
-# Run-file creates the short-lived credential file in WSL and removes it on
-# exit. No secrets enter GitHub, a PowerShell variable, stdout or arguments.
-$doctor = & $wsl -d $WslDistribution -- $VaultCli doctor --json 2>$null
+# Verify the existing Vault card using its documented metadata-only commands.
+# No auth values enter PowerShell, process arguments, files or logs.
+if (-not [IO.Path]::IsPathFullyQualified($VaultCli) -or
+    -not (Test-Path -LiteralPath $VaultCli -PathType Leaf)) {
+    throw 'RESTORE_NATIVE_VAULT_NOT_FOUND'
+}
+if ((Get-Item -LiteralPath $VaultCli).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw 'RESTORE_VAULT_EXECUTABLE_REPARSE_FORBIDDEN'
+}
+$doctor = & $VaultCli doctor --json 2>$null
 if ($LASTEXITCODE -ne 0) { throw 'RESTORE_VAULT_NOT_HEALTHY' }
-try {
-    $doctorResult = $doctor | ConvertFrom-Json -ErrorAction Stop
-    if ($doctorResult.ok -ne $true -or $doctorResult.result.healthy -ne $true) {
-        throw 'RESTORE_VAULT_NOT_HEALTHY'
-    }
-} catch {
+try { $health = $doctor | ConvertFrom-Json -ErrorAction Stop }
+catch { throw 'RESTORE_VAULT_DOCTOR_RESPONSE_INVALID' }
+if ($health.ok -ne $true -or $health.result.healthy -eq $false) {
     throw 'RESTORE_VAULT_NOT_HEALTHY'
 }
-
-$configured = @(& $wsl -d $WslDistribution -- /usr/bin/env "INTERNET_VM_IPV4=$VmIpv4" `
-    $VaultCli run-file --require-complete --suffix .json `
-    internet.vm.dataplane-auth INTERNET_VM_AUTH_FILE -- `
-    /usr/bin/python3 /mnt/c/internet/windows/configure_from_vault.py 2>$null)
-if ($LASTEXITCODE -ne 0 -or $configured -notcontains 'WINDOWS_NATIVE_CONFIGURE=CODE_PASS') {
-    throw 'RESTORE_VAULT_CONFIGURE_FAILED_CHECK_NATIVE_CONFIG_BEFORE_RETRY'
+$record = 'internet.vm.dataplane-auth'
+$cardJson = & $VaultCli inspect $record --json 2>$null
+if ($LASTEXITCODE -ne 0) { throw 'RESTORE_VAULT_RECORD_UNAVAILABLE' }
+try { $card = $cardJson | ConvertFrom-Json -ErrorAction Stop }
+catch { throw 'RESTORE_VAULT_CARD_INVALID' }
+$m = $card.result
+if ($card.ok -ne $true -or $m.name -cne $record -or
+    $m.archived -ne $false -or $m.metadata_state -cne 'described' -or
+    $m.resource -cne '2639d7c9-89f1-4381-a8b2-e1c3c69ef0d6' -or
+    $m.provider -cne 'local' -or $m.purpose -cne 'dataplane-auth' -or
+    $m.projects -cnotcontains 'internet' -or
+    $m.fields -cnotcontains 'value') {
+    throw 'RESTORE_VAULT_CARD_MISMATCH'
 }
-
-$restoredJson = & $exe restore $SettingsDirectory --json
-if ($LASTEXITCODE -ne 0) { throw 'RESTORE_SETTINGS_FAILED_CHECK_NATIVE_CONFIG_BEFORE_RETRY' }
+# Confirmed native contract: Vault launches the trusted child and pipes
+# exactly the chosen field. Never print the Vault/child response; independently
+# read back the actual native state rather than relying on wrapper JSON shape.
+& $VaultCli run-stdin --field value --json $record -- $exe restore $SettingsDirectory --auth-stdin $VmIpv4 --json 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw 'RESTORE_VAULT_CHILD_FAILED_INSPECT_STATE_BEFORE_RETRY'
+}
+$restoredJson = & $exe restore verify $SettingsDirectory $VmIpv4 --json
+if ($LASTEXITCODE -ne 0) { throw 'RESTORE_NATIVE_READBACK_FAILED_INSPECT_STATE' }
 $restored = $restoredJson | ConvertFrom-Json -ErrorAction Stop
-if ($restored.ok -ne $true -or $restored.managed_tun_restored -ne $false) {
+if ($restored.ok -ne $true -or $restored.managed_tun_restored -ne $false -or
+    $restored.native_check -cne 'PASS' -or $restored.network_mutation -cne 'NONE') {
     throw 'RESTORE_INACTIVE_STATE_UNVERIFIED'
 }
 Write-Output 'INTERNET_RESTORE=PASS'

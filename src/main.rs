@@ -128,12 +128,25 @@ fn diagnostic_output(ids: &[&str], deep: bool, json_mode: bool, check_scope: boo
     );
     code
 }
+
+fn proxy_test_exit(value: &Value) -> i32 {
+    if value["ok"] == true {
+        0
+    } else if value["results"]
+        .as_array()
+        .is_some_and(|results| results.iter().any(|result| result["status"] == "FAILED"))
+    {
+        2
+    } else {
+        3 // Unverified/timeout is not a proven endpoint failure.
+    }
+}
 fn apply_route(target: Target, raw: &str) -> Result<Value, &'static str> {
     let route: Route = raw.parse().map_err(|_| "ROUTE_UNSUPPORTED")?;
     let running = match lifecycle::is_running() {
         Ok(v) => v,
         Err("WINDOWS_ONLY") => return Err("WINDOWS_ONLY"),
-        Err(_) => return Err("TASK_READBACK_UNKNOWN"),
+        Err(reason) => return Err(reason),
     };
     selector::select(&config::installed(), target, route, running)?;
     Ok(
@@ -141,17 +154,22 @@ fn apply_route(target: Target, raw: &str) -> Result<Value, &'static str> {
               "runtime_confirmed":running,"next_action":if running {"internet diagnose"} else {"internet start"}}),
     )
 }
-fn configure_stdin() -> Result<Value, &'static str> {
-    if lifecycle::is_running()? {
-        return Err("CONFIGURE_REQUIRES_STOP");
-    }
+fn read_config_stdin() -> Result<Vec<u8>, &'static str> {
+    const MAX_INPUT: usize = 512 * 1024;
     let mut input = Vec::new();
     io::stdin()
-        .take(512 * 1024)
+        .take((MAX_INPUT + 1) as u64)
         .read_to_end(&mut input)
         .map_err(|_| "CONFIG_STDIN_FAILED")?;
-    let c: Value = serde_json::from_slice(&input).map_err(|_| "CONFIG_JSON_INVALID")?;
-    config::validate(&c)?;
+    if input.len() > MAX_INPUT {
+        return Err("CONFIG_STDIN_TOO_LARGE");
+    }
+    Ok(input)
+}
+
+fn persist_native_config(c: &Value) -> Result<(), &'static str> {
+    config::validate(c)?;
+    let native = serde_json::to_vec(c).map_err(|_| "CONFIG_SERIALIZE_FAILED")?;
     let path = config::installed();
     let dir = path.parent().ok_or("CONFIG_PATH_INVALID")?;
     config::protect_private_directory(dir)?;
@@ -162,16 +180,29 @@ fn configure_stdin() -> Result<Value, &'static str> {
             .create_new(true)
             .open(&temporary)
             .map_err(|_| "CONFIG_CHECK_CONFLICT")?;
-        file.write_all(&input)
-            .map_err(|_| "CONFIG_CHECK_WRITE_FAILED")?;
+        if file.write_all(&native).is_err() {
+            drop(file);
+            let _ = fs::remove_file(&temporary);
+            return Err("CONFIG_CHECK_WRITE_FAILED");
+        }
     }
     let result = lifecycle::native_check(&temporary);
     let _ = fs::remove_file(&temporary);
     result?;
-    config::write_checked(&path, &c)?;
-    if config::read(&path).is_err() {
+    config::write_checked(&path, c)?;
+    if config::read(&path)? != *c {
         return Err("CONFIG_READBACK_FAILED");
     }
+    Ok(())
+}
+
+fn configure_stdin() -> Result<Value, &'static str> {
+    if lifecycle::is_running()? {
+        return Err("CONFIGURE_REQUIRES_STOP");
+    }
+    let input = read_config_stdin()?;
+    let c: Value = serde_json::from_slice(&input).map_err(|_| "CONFIG_JSON_INVALID")?;
+    persist_native_config(&c)?;
     Ok(
         json!({"ok":true,"native_check":"PASS","source":"vault-trusted-stdin","config":"installed","next_action":"internet start"}),
     )
@@ -283,7 +314,31 @@ fn backup_verify(dir: &Path) -> Result<Value, &'static str> {
         "network_mutation":"NONE",
         "next_action":"Restore your existing Vault separately, configure native sing-box, then internet restore <directory>"}))
 }
-fn restore(dir: &Path) -> Result<Value, &'static str> {
+fn require_fresh_path(path: &Path) -> Result<(), &'static str> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err("RESTORE_FRESH_STATE_ALREADY_PRESENT"),
+        Err(_) => Err("RESTORE_FRESH_STATE_UNVERIFIED"),
+    }
+}
+
+fn restored_native(original: &Value, desktop: Route, wsl: Route) -> Result<Value, &'static str> {
+    let base = tun::render_native(original, &tun::Settings::default(), &[])?;
+    let next = config::with_selected(
+        &config::with_selected(&base, Target::Desktop, desktop)?,
+        Target::Wsl,
+        wsl,
+    )?;
+    if next["inbounds"].as_array().is_none_or(|a| a.len() != 2) {
+        return Err("RESTORE_NATIVE_TUN_NOT_OFF");
+    }
+    Ok(next)
+}
+
+/// Internal trusted-child entry point. The Vault transport is not owned here.
+/// A fresh restore checks the whole snapshot before consuming auth and never
+/// enables the native task or TUN. Partial disk effects are reported, not replayed.
+fn restore(dir: &Path, auth_vm_ipv4: Option<&str>) -> Result<Value, &'static str> {
     if lifecycle::is_running()? {
         return Err("RESTORE_REQUIRES_STOP");
     }
@@ -295,42 +350,92 @@ fn restore(dir: &Path) -> Result<Value, &'static str> {
         .count();
     let path = config::installed();
     let tun_path = tun::path();
-    let original = config::read(&path)?;
-    let old_tun = tun::read_at(&tun_path)?;
-    let off = tun::Settings::default();
-    let base = tun::render_native(&original, &off, &[])?;
-    let next = config::with_selected(
-        &config::with_selected(&base, Target::Desktop, desktop)?,
-        Target::Wsl,
-        wsl,
-    )?;
-    // No actual TUN activation can occur here, including if saved was ON.
-    if next["inbounds"].as_array().is_some_and(|a| a.len() != 2) {
-        return Err("RESTORE_NATIVE_TUN_NOT_OFF");
-    }
-    config::write_checked(&path, &next)?;
-    if let Err(code) = tun::restore_inactive_at(&tun_path, &saved) {
-        let config_rolled_back = config::write_checked(&path, &original).is_ok()
-            && config::read(&path).is_ok_and(|c| c == original);
-        // A prior active TUN cannot be faithfully rolled back with a
-        // no-activation restore operation: report uncertainty, not success.
-        let tun_rolled_back =
-            !old_tun.managed_tun && tun::restore_inactive_at(&tun_path, &old_tun).is_ok();
-        if !config_rolled_back || !tun_rolled_back {
-            return Err("RESTORE_PARTIAL_UNKNOWN");
+    let next = if let Some(ip) = auth_vm_ipv4 {
+        lifecycle::require_fresh_restore_task()?;
+        require_fresh_path(&path)?;
+        require_fresh_path(&tun_path)?;
+        require_fresh_path(&path.with_file_name("sing-box.incoming.json"))?;
+        require_fresh_path(&path.with_file_name("sing-box.previous.json"))?;
+        require_fresh_path(&path.with_file_name("sing-box.check.json"))?;
+        tun::read_at(&tun_path)?;
+        let input = read_config_stdin()?;
+        let native = internet::auth::render(&input, ip)?;
+        let next = restored_native(&native, desktop, wsl)?;
+        // Recheck the disabled task and fresh state after reading the pipe.
+        lifecycle::require_fresh_restore_task()?;
+        require_fresh_path(&path)?;
+        require_fresh_path(&tun_path)?;
+        persist_native_config(&next)?;
+        tun::restore_inactive_at(&tun_path, &saved).map_err(|_| "RESTORE_PARTIAL_UNKNOWN")?;
+        next
+    } else {
+        let original = config::read(&path)?;
+        let old_tun = tun::read_at(&tun_path)?;
+        let next = restored_native(&original, desktop, wsl)?;
+        config::write_checked(&path, &next)?;
+        if let Err(code) = tun::restore_inactive_at(&tun_path, &saved) {
+            let config_rolled_back = config::write_checked(&path, &original).is_ok()
+                && config::read(&path).is_ok_and(|c| c == original);
+            // Existing settings restore has its existing no-activation semantics.
+            let tun_rolled_back =
+                !old_tun.managed_tun && tun::restore_inactive_at(&tun_path, &old_tun).is_ok();
+            if !config_rolled_back || !tun_rolled_back {
+                return Err("RESTORE_PARTIAL_UNKNOWN");
+            }
+            return Err(code);
         }
-        return Err(code);
-    }
+        next
+    };
     if config::read(&path)? != next {
         return Err("RESTORE_READBACK_FAILED");
+    }
+    let mut expected = saved.clone();
+    expected.managed_tun = false;
+    if tun::read_at(&tun_path)? != expected {
+        return Err("RESTORE_TUN_READBACK_FAILED");
+    }
+    if auth_vm_ipv4.is_some() {
+        lifecycle::require_fresh_restore_task().map_err(|_| "RESTORE_PARTIAL_UNKNOWN")?;
     }
     Ok(json!({"ok":true,"restored":"windows_wsl_and_selected_apps",
         "managed_tun_saved":saved.managed_tun,"managed_tun_restored":false,
         "exact_paths_to_review":exact_paths,
         "tun_activation":"REQUIRES_EXPLICIT_USER_ACTION",
         "contains_secrets":false,"vault_included":false,
-        "next_action":"Restore full Secret Vault separately; start and verify proxy-only first; use internet tun on explicitly if needed"}))
+        "native_check":if auth_vm_ipv4.is_some() {"PASS"} else {"NOT_RUN"},
+        "network_mutation":"NONE",
+        "next_action":"Start and verify proxy-only first; use internet tun on explicitly if needed"}))
 }
+/// Read-only confirmation after the native Vault child returns. Never read
+/// the credential record again; check the owned native config and saved choices.
+fn verify_fresh_restore(dir: &Path, vm_ip: &str) -> Result<Value, &'static str> {
+    let endpoint = internet::auth::public_ipv4(vm_ip)?.to_string();
+    lifecycle::require_fresh_restore_task()?;
+    let (desktop, wsl, mut expected) = read_backup(dir)?;
+    let c = config::read(&config::installed())?;
+    expected.managed_tun = false;
+    if c["inbounds"].as_array().is_none_or(|a| a.len() != 2)
+        || c.get("endpoints").is_some()
+        || c["outbounds"][0]["server"] != endpoint
+        || config::selected(&c, Target::Desktop)? != desktop
+        || config::selected(&c, Target::Wsl)? != wsl
+        || tun::read_at(&tun::path())? != expected
+    {
+        return Err("RESTORE_NATIVE_READBACK_MISMATCH");
+    }
+    lifecycle::native_check(&config::installed())?;
+    lifecycle::require_fresh_restore_task()?;
+    let exact_paths = expected
+        .applications
+        .iter()
+        .filter(|a| a.contains('\\'))
+        .count();
+    Ok(
+        json!({"ok":true,"managed_tun_restored":false,"native_check":"PASS",
+        "network_mutation":"NONE","exact_paths_to_review":exact_paths}),
+    )
+}
+
 fn execute(args: &[String], json_mode: bool) -> i32 {
     let a: Vec<&str> = args
         .iter()
@@ -389,7 +494,7 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                     } else {
                         print_proxy_tests(&v);
                     }
-                    if v["ok"] == true { 0 } else { 2 }
+                    proxy_test_exit(&v)
                 }
                 Err(code) => {
                     emit(&json!({"ok":false,"reason_code":code}), json_mode);
@@ -418,6 +523,8 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
         }
         ("wsl", ["wsl", "sync"]) => lifecycle::sync_wsl()
             .map(|_| json!({"ok":true,"observed":"wsl-bound","next_action":"internet start"})),
+        ("recover", ["recover", "check"]) => lifecycle::recover(true),
+        ("recover", ["recover"]) => lifecycle::recover(false),
         ("start", ["start"]) => lifecycle::start()
             .map(|_| json!({"ok":true,"owner":"Windows Task Scheduler","observed":"running"})),
         ("stop", ["stop"]) => lifecycle::stop()
@@ -427,12 +534,14 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
         ("configure", ["configure", "--stdin"]) => configure_stdin(),
         ("backup", ["backup", "export", path]) => backup_export(Path::new(path)),
         ("backup", ["backup", "verify", path]) => backup_verify(Path::new(path)),
-        ("restore", ["restore", path]) => restore(Path::new(path)),
+        ("restore", ["restore", "verify", path, ip]) => verify_fresh_restore(Path::new(path), ip),
+        ("restore", ["restore", path]) => restore(Path::new(path), None),
+        ("restore", ["restore", path, "--auth-stdin", ip]) => restore(Path::new(path), Some(ip)),
         ("help", _) | ("--help", _) => Ok(
             json!({"version":env!("CARGO_PKG_VERSION"),"commands":["status [--deep]","tree","inspect <id>","diagnose [id]",
             "route <direct-auto|direct-hysteria2|direct-vless|warp-auto|warp-hysteria2|warp-vless>",
-            "wsl route <same>","wsl tun <on|off|status|diagnose>","wsl tun dns setup (one-time native Ubuntu setup)","wsl sync (offline attach)","start","stop","restart","configure --stdin",
-            "backup export <external-directory>","backup verify <directory>","restore <external-directory>",
+             "wsl route <same>","wsl tun <on|off|status|diagnose>","wsl tun dns setup (one-time native Ubuntu setup)","wsl sync (offline attach)","start","stop","restart","recover check (read-only)","recover (guarded one-shot restart)","configure --stdin",
+            "backup export <external-directory>","backup verify <directory>","restore <external-directory>","restore <directory> --auth-stdin <verified-public-ipv4> (trusted child)","restore verify <directory> <verified-public-ipv4>",
              "windows-mode <normal|selected|all|status>",
              "tun <status|on|off>","selected-apps <status|on|off|add EXE|remove EXE>",
             "app <list|running|status|EXE vm|EXE direct|diagnose EXE>",
@@ -503,6 +612,12 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                         "WSL Windows WireGuard endpoint is absent or its peer differs; Windows sing-box/TUN/MCP unchanged. Inspect exact endpoint and configure separately, then retry WSL ON"
                     } else if code == "WSL_TUN_GUEST_OWNER_CONFLICT" {
                         "Inspect Ubuntu interface, rules and DNS; do not remove unidentified resources"
+                    } else if code == "WSL_BOOT_RESTORE_IN_PROGRESS" {
+                        "Ubuntu boot is restoring its own TUN once; wait for bounded completion, then run internet wsl tun status"
+                    } else if code == "WSL_BOOT_OWNER_CONFLICT" || code == "WSL_BOOT_HOOK_NOT_READY" {
+                        "Foreign or invalid Ubuntu /etc/wsl.conf boot command; inspect exact owner without overwriting it"
+                    } else if code.starts_with("WSL_BOOT_") {
+                        "Inspect internet wsl tun status and Ubuntu boot owner; Windows TUN, Task and WindowsAdminMCP were not restarted"
                     } else if code == "WSL_WG_FIREWALL_OWNER_CONFLICT" {
                         "INTERNET-WSL-WG-43913: rule identity or WSL interface ownership conflicts. Check exact rule and current vEthernet (WSL) adapter; no broad firewall change"
                     } else if code == "WSL_WG_FIREWALL_RECONFIGURATION_REQUIRED" {
@@ -517,6 +632,38 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                         "Inspect Windows sing-box task and Ubuntu routes before attempting any further change"
                     } else if code == "TASK_PROCESS_NOT_RUNNING" {
                         "INTERNET-SingBox: Task Scheduler did not report a running owned process after start; inspect exact task and native sing-box process"
+                    } else if code == "CONFIG_ACCESS_DENIED" {
+                        "Run the same command in an elevated terminal; do not change C:\\internet\\config permissions"
+                    } else if code == "RECOVERY_CONTROL_INDEPENDENCE_UNPROVEN" {
+                        "Recovery refused: WindowsAdminMCP physical control route not independently verified; inspect control without stopping sing-box"
+                    } else if code == "RECOVERY_OTHER_SELECTED_TCP_ACTIVE" {
+                        "Recovery refused: selected Windows applications have active TCP connections; preserve live ChatGPT/Codex/other sessions and retry only when safely idle"
+                    } else if code == "RECOVERY_APP_IDENTITY_AMBIGUOUS" || code == "RECOVERY_APP_INVENTORY_ACCESS_DENIED" {
+                        "Recovery refused: exact application/socket ownership is ambiguous or permission-limited; rerun elevated read-only inspection"
+                    } else if code == "RECOVERY_ALL_MODE_IS_NOT_QUIESCENT" {
+                        "Recovery refused in ALL mode: other traffic may be active; do not interrupt arbitrary apps or remote control"
+                    } else if code == "RECOVERY_MANUAL_STOP_HONORED" {
+                        "The owned task is not running; deliberate STOP is honored and recover will not activate it"
+                    } else if code == "RECOVERY_TUN_NATIVE_DRIFT" || code == "RECOVERY_DESKTOP_SELECTOR_DRIFT" {
+                        "Inspect exact owned TUN/config/selector readback; refuse restart while state disagrees"
+                    } else if code == "RECOVERY_DIRECT_VM_IPV4_REQUIRED" {
+                        "Recovery requires an already selected DIRECT route to verify the configured VM IPv4; no selector is changed automatically"
+                    } else if code == "RECOVERY_CAUSE_UNVERIFIED_NO_MUTATION" {
+                        "No safe local restart indication (TLS/HTTP/IP/unknown); run deep diagnosis and check VM/network independently"
+                    } else if code == "RECOVERY_ALREADY_RUNNING_OR_INTERRUPTED" {
+                        "A recovery.inprogress guard exists in owned config; inspect prior recovery before removing it manually"
+                    } else if code.starts_with("RECOVERY_") {
+                        "Recovery is unconfirmed or was refused; inspect owned Task, TUN, independent MCP, native config and real HTTPS before another explicit attempt"
+                    } else if code == "CONFIG_NOT_CONFIGURED" {
+                        "Native configuration was not found; verify the installed release and provision using the supported configure command"
+                    } else if code == "CONFIG_JSON_INVALID" || code == "CONFIG_READ_FAILED" {
+                        "Inspect the exact protected native configuration in an elevated terminal; do not overwrite it blindly"
+                    } else if code == "TASK_ACCESS_DENIED" || code == "TASK_XML_READBACK_FAILED" {
+                        "Run the same command in an elevated terminal and inspect INTERNET-SingBox ownership; do not change task ACLs"
+                    } else if code == "TASK_NOT_INSTALLED" {
+                        "The owned INTERNET-SingBox task was not found; install the verified GitHub release, without starting a foreign sing-box"
+                    } else if code == "TASK_READBACK_FAILED" || code == "TASK_COM_CONNECT_FAILED" {
+                        "Inspect the Task Scheduler service and exact owned task; do not assume STOPPED"
                     } else if code == "SING_BOX_API_UNREACHABLE" || code == "SING_BOX_API_DEADLINE_EXCEEDED" {
                         "INTERNET-SingBox is running but the Desktop selector API is not ready; inspect native 127.0.0.1:9090 before changing Windows or WSL routes"
                     } else if code == "SING_BOX_SELECTOR_READBACK_INVALID" {
@@ -531,6 +678,10 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
                         "Select a directory containing internet-settings.json; no Vault credentials belong in this backup"
                     } else if code.starts_with("BACKUP_") {
                         "Backup invalid; use internet backup verify <directory> before restoring. No network changes were requested"
+                    } else if code == "RESTORE_FRESH_TASK_NOT_DISABLED" {
+                        "Stop the owned Windows task explicitly before fresh restore"
+                    } else if code == "RESTORE_FRESH_STATE_ALREADY_PRESENT" || code == "RESTORE_PARTIAL_UNKNOWN" {
+                        "Inspect existing configuration and TUN state; do not repeat fresh restore"
                     } else if code == "RESTORE_REQUIRES_STOP" {
                         "Restore needs a stopped INTERNET-SingBox; stop only with a safe independent control path"
                     } else if code == "CONFIG_NOT_CONFIGURED" && command == "restore" {
@@ -544,6 +695,11 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
             {
                 2
             } else if code == "TASK_READBACK_UNKNOWN"
+                || code == "TASK_ACCESS_DENIED"
+                || code == "TASK_XML_READBACK_FAILED"
+                || code == "TASK_READBACK_FAILED"
+                || code == "CONFIG_ACCESS_DENIED"
+                || code == "CONFIG_READ_FAILED"
                 || code == "SING_BOX_API_UNREACHABLE"
                 || code == "S4_INDEPENDENT_CONTROL_NOT_VERIFIED"
                 || code == "TUN_STATE_INTERRUPTED"
@@ -591,7 +747,7 @@ fn print_proxy_list(v: &Value) {
             );
         }
     }
-    println!("Credentials: Local Secret Vault (one login/password for all six).");
+    println!("Credentials: protected native sing-box runtime config (one account for all six).");
     println!("For HTTPS always use the DNS name shown, not the IP address.");
 }
 fn print_proxy_tests(v: &Value) {
@@ -605,13 +761,13 @@ fn print_proxy_tests(v: &Value) {
                 x["port"],
                 x["status"].as_str().unwrap_or("-"),
                 x["exit_ip"].as_str().unwrap_or("-"),
-                x["duration_ms"],
+                x["duration_ms"].as_u64().unwrap_or(0),
                 x["reason_code"].as_str().unwrap_or("-")
             );
         }
     }
     println!(
-        "PASS {}/{}; WARP is a different observed egress IP, not provider-identity proof.",
+        "PASS {}/{}; WARP PASS requires native trace and non-VM IP; no proof for failed/unknown paths.",
         v["pass"], v["total"]
     );
 }
@@ -828,7 +984,7 @@ fn menu_proxies() -> Option<Vec<String>> {
     println!("=== PROXY SETTINGS AND TESTS ===");
     println!("1. Addresses and ports");
     println!("2. Credentials (local terminal only)");
-    println!("3. Test six proxies (real HTTPS; WSL Vault credentials remain private)");
+    println!("3. Test six proxies (native Windows HTTPS; no Ubuntu dependency)");
     println!("0. Back (Enter = back)");
     match read_choice("Proxy action: ")?.as_str() {
         "1" => Some(vec!["proxies".into(), "list".into()]),
@@ -1076,11 +1232,17 @@ fn menu() -> i32 {
                 println!("1. Start managed sing-box (safe if already running)");
                 println!("2. Stop sing-box (interrupts TUN and may disconnect MCP)");
                 println!("3. Restart sing-box (interrupts connections and may disconnect MCP)");
+                println!("4. Inspect guarded recovery eligibility (read-only)");
+                println!(
+                    "5. Recover once only if native ownership, HTTPS fault and independent control are verified"
+                );
                 println!("0. Back (Enter = back)");
                 read_choice("Action: ").map(|v| match v.as_str() {
                     "1" => vec!["start".into()],
                     "2" => vec!["stop".into()],
                     "3" => vec!["restart".into()],
+                    "4" => vec!["recover".into(), "check".into()],
+                    "5" => vec!["recover".into()],
                     "0" | "" => vec![],
                     _ => vec!["invalid".into()],
                 })
@@ -1131,6 +1293,22 @@ mod exit_tests {
         d.health = health;
         d.reason_code = reason;
         d
+    }
+    #[test]
+    fn proxy_exit_distinguishes_unknown_from_proven_failure() {
+        assert_eq!(
+            proxy_test_exit(&json!({"ok":true,"results":[{"status":"PASS"}]})),
+            0
+        );
+        assert_eq!(
+            proxy_test_exit(&json!({"ok":false,"results":[{"status":"UNKNOWN"}]})),
+            3
+        );
+        assert_eq!(
+            proxy_test_exit(&json!({"ok":false,"results":[{"status":"PASS"},{"status":"FAILED"}]})),
+            2
+        );
+        assert_eq!(proxy_test_exit(&json!({"ok":false,"results":[]})), 3);
     }
     #[test]
     fn stopped_local_task_never_exits_zero() {

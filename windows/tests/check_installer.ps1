@@ -26,7 +26,28 @@ try {
     }
     'INVALID_INSTALL_NOOP=PASS'
 
-    & ./windows/install.ps1 -PackagePath $PackagePath | Out-Null
+    $failed=$false
+    try { & ./windows/install.ps1 -PackagePath $PackagePath -ExpectedSha256 ('0' * 64) | Out-Null }
+    catch {
+        if ($_.Exception.Message -cne 'PACKAGE_OUTER_SHA256_MISMATCH') { throw }
+        $failed=$true
+    }
+    if (-not $failed -or (Test-Path -LiteralPath $root)) { throw 'INVALID_OUTER_HASH_MUTATED_STATE' }
+    $failed=$false
+    try { & ./windows/install.ps1 -PackagePath $PackagePath -ReleaseTag 'v0.0.0' | Out-Null }
+    catch {
+        if ($_.Exception.Message -cne 'PACKAGE_RELEASE_VERSION_MISMATCH') { throw }
+        $failed=$true
+    }
+    if (-not $failed -or (Test-Path -LiteralPath $root)) { throw 'INVALID_RELEASE_VERSION_MUTATED_STATE' }
+    $packageHash=(Get-FileHash -LiteralPath $PackagePath -Algorithm SHA256).Hash
+    $initial=@(& ./windows/install.ps1 -PackagePath $PackagePath -ReleaseTag 'v0.2.8' -ExpectedSha256 $packageHash)
+    if ($initial -notcontains 'INSTALL_VERSION=0.2.8' -or
+        $initial -notcontains 'INSTALL_CONFIGURATION=NOT_CONFIGURED' -or
+        $initial -notcontains 'INSTALL_NETWORK_MUTATION=NONE') {
+        throw 'CLEAN_INSTALL_RECEIPT_INVALID'
+    }
+    'PACKAGE_VERSION_AND_OUTER_HASH_GATE=PASS'
     $exe=Join-Path $root 'internet.exe'
     if(-not (Test-Path -LiteralPath $exe) -or
        (Test-Path -LiteralPath (Join-Path $root 'config/sing-box.json'))){
@@ -56,6 +77,21 @@ try {
         throw 'CANONICAL_SETTINGS_PRE_VAULT_VERIFICATION_FAILED'
     }
     'GITHUB_CANONICAL_SETTINGS_BUNDLED=PASS'
+    if ($bundledCheck.applications -ne 23 -or
+        @(Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.py').Count -ne 0) {
+        throw 'NATIVE_PACKAGE_SCOPE_INVALID'
+    }
+    $failed=$false
+    try {
+        & (Join-Path $root 'windows/restore.ps1') -VmIpv4 '8.8.8.8' -VaultCli (Join-Path $stage 'missing-vault.exe') | Out-Null
+    } catch {
+        if ($_.Exception.Message -cne 'RESTORE_NATIVE_VAULT_NOT_FOUND') { throw }
+        $failed=$true
+    }
+    if (-not $failed -or (Test-Path -LiteralPath (Join-Path $root 'config/sing-box.json'))) {
+        throw 'MISSING_VAULT_MUTATED_STATE'
+    }
+    'NATIVE_VAULT_ABSENT_NO_NETWORK=PASS'
     $failed=$false
     try {
         & ./windows/restore.ps1 -VmIpv4 'not-an-ip' | Out-Null
@@ -129,7 +165,7 @@ try {
     'NATIVE_TASK_RECOVERY_UPGRADE=PASS'
 
     # Real stopped-restore test only on disposable CI Windows with fake auth.
-    & python (Join-Path $PSScriptRoot 'check_restore.py')
+    & python (Join-Path $PSScriptRoot 'check_restore.py') $PackagePath
     if ($LASTEXITCODE -ne 0) { throw 'U2_STOPPED_RESTORE_CI_FAILED' }
     $settings=Join-Path $stage 'existing-config-fixture'
     & $exe backup export $settings --json | Out-Null
