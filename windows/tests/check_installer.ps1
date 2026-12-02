@@ -26,7 +26,28 @@ try {
     }
     'INVALID_INSTALL_NOOP=PASS'
 
-    & ./windows/install.ps1 -PackagePath $PackagePath | Out-Null
+    $failed=$false
+    try { & ./windows/install.ps1 -PackagePath $PackagePath -ExpectedSha256 ('0' * 64) | Out-Null }
+    catch {
+        if ($_.Exception.Message -cne 'PACKAGE_OUTER_SHA256_MISMATCH') { throw }
+        $failed=$true
+    }
+    if (-not $failed -or (Test-Path -LiteralPath $root)) { throw 'INVALID_OUTER_HASH_MUTATED_STATE' }
+    $failed=$false
+    try { & ./windows/install.ps1 -PackagePath $PackagePath -ReleaseTag 'v0.0.0' | Out-Null }
+    catch {
+        if ($_.Exception.Message -cne 'PACKAGE_RELEASE_VERSION_MISMATCH') { throw }
+        $failed=$true
+    }
+    if (-not $failed -or (Test-Path -LiteralPath $root)) { throw 'INVALID_RELEASE_VERSION_MUTATED_STATE' }
+    $packageHash=(Get-FileHash -LiteralPath $PackagePath -Algorithm SHA256).Hash
+    $initial=@(& ./windows/install.ps1 -PackagePath $PackagePath -ReleaseTag 'v0.2.8' -ExpectedSha256 $packageHash)
+    if ($initial -notcontains 'INSTALL_VERSION=0.2.8' -or
+        $initial -notcontains 'INSTALL_CONFIGURATION=NOT_CONFIGURED' -or
+        $initial -notcontains 'INSTALL_NETWORK_MUTATION=NONE') {
+        throw 'CLEAN_INSTALL_RECEIPT_INVALID'
+    }
+    'PACKAGE_VERSION_AND_OUTER_HASH_GATE=PASS'
     $exe=Join-Path $root 'internet.exe'
     if(-not (Test-Path -LiteralPath $exe) -or
        (Test-Path -LiteralPath (Join-Path $root 'config/sing-box.json'))){

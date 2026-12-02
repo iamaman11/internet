@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tempfile
 
@@ -24,8 +25,16 @@ def check(value, code):
         raise AssertionError(code)
 
 def cmd(*args, data=None, fail=None):
+    # The fixture producer uses Python; installed children get native-only PATH.
+    env = os.environ.copy()
+    system = Path(env["SystemRoot"]) / "System32"
+    env["PATH"] = os.pathsep.join(map(str, (system, system / "WindowsPowerShell" / "v1.0")))
+    for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
+        env.pop(name, None)
+    check(shutil.which("python.exe", path=env["PATH"]) is None,
+          "NATIVE_RESTORE_PYTHON_ON_PATH")
     r = subprocess.run([str(CLI), *args, "--json"], input=data,
-                       capture_output=True, timeout=35)
+                       capture_output=True, timeout=35, env=env)
     try:
         result = json.loads(r.stdout)
     except (UnicodeError, ValueError):

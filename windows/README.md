@@ -5,14 +5,18 @@ This is part of the existing S2 task in issue #16; no separate deployment plan.
 The only supported installation root is `C:\internet`. Windows sing-box runs
 under a single on-demand Task Scheduler task, `INTERNET-SingBox`. The Rust
 `internet.exe` is short-lived; it does not supervise the dataplane. Windows bootstrap
-registers the native task exactly once with SYSTEM identity and no triggers. The
+registers the native task exactly once with SYSTEM identity, disabled initially,
+with the existing native recovery trigger. The
 normal `internet start` only starts that pre-existing verified task: it never
 creates persistence, services or scheduler entries.
 
-The candidate workflow emits `internet-windows-x64.zip` plus
-`install.ps1`. With no explicit `-ReleaseTag`, the installer downloads the
-latest published **stable** Release (not an unmerged CI candidate); an explicit
-tag or an offline `-PackagePath` pins a particular artifact. The installer verifies every packaged file against
+The candidate workflow emits `internet-windows-x64.zip`, `install.ps1` and
+`release-receipt.json` (version, exact Git commit, CI run, both SHA-256 values).
+The v0.2.8 installer resolves a stable Release tag through GitHub, verifies the
+independently reported asset size and SHA-256 before extraction, and checks
+the manifest version/commit plus actual CLI version. An explicit tag pins
+the version. Offline `-PackagePath` may be paired with the independently
+obtained `-ExpectedSha256`. The installer verifies every packaged file against
 `manifest.json`, preserves `config/` and `state/`, refuses a foreign
 installation root, never changes WARP, firewall, DNS or routes, and registers the on-demand task without starting it automatically. The first command is
 `C:\internet\internet.exe status --json`. Without restored Vault configuration,
@@ -55,7 +59,12 @@ An interrupted or repeated fresh restore is explicitly refused.
 The disposable Windows package CI compares the whole installed config with the
 previous Python reference using ephemeral fixture auth. The Windows Vault
 invocation contract is still unverified; this renderer alone does **not**
-make the old restore script independent of WSL.
+make the old restore script independent of WSL. The old bridge remains only
+until the native Vault contract is confirmed. Do not publish v0.2.8 as a
+complete native migration release before that integration passes.
+Windows restore CI runs the installed CLI with a native-only PATH;
+Python creates fake auth and independently compares output. This does not
+claim that the real native Vault has been tested.
 
 ## Moving to a fresh Windows installation
 

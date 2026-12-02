@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [string]$PackagePath,
-    [string]$ReleaseTag = 'latest'
+    [string]$ReleaseTag = 'latest',
+    [string]$ExpectedSha256
 )
 $ErrorActionPreference = 'Stop'
 $root = 'C:\internet'
@@ -68,41 +69,71 @@ try {
     if ([IO.Path]::GetPathRoot($stage) -cne [IO.Path]::GetPathRoot($root)) {
         throw 'INSTALL_TEMP_VOLUME_MISMATCH'
     }
+    if ($ReleaseTag -cnotmatch '^(latest|v[0-9]+\.[0-9]+\.[0-9]+)$') {
+        throw 'RELEASE_TAG_INVALID'
+    }
+    if ($ExpectedSha256 -and $ExpectedSha256 -cnotmatch '^[A-Fa-f0-9]{64}$') {
+        throw 'PACKAGE_EXPECTED_SHA256_INVALID'
+    }
     if (-not $PackagePath) {
-        if ($ReleaseTag -cnotmatch '^(latest|v[0-9]+\.[0-9]+\.[0-9]+)$') {
-            throw 'RELEASE_TAG_INVALID'
-        }
-        $PackagePath = Join-Path $stage 'internet-windows-x64.zip'
-        $uri = if ($ReleaseTag -ceq 'latest') {
-            'https://github.com/iamaman11/internet/releases/latest/download/internet-windows-x64.zip'
-        } else {
-            "https://github.com/iamaman11/internet/releases/download/$ReleaseTag/internet-windows-x64.zip"
-        }
-        # Windows 11 provides native curl.exe. This is the only online
-        # transport, with an explicit deadline and exit-code readback.
-        # Keep the existing package manifest/hash validation below.
         $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
         if (-not (Test-Path -LiteralPath $curl -PathType Leaf)) {
             throw 'WINDOWS_NATIVE_CURL_UNAVAILABLE'
         }
+        $releaseApi = if ($ReleaseTag -ceq 'latest') {
+            'https://api.github.com/repos/iamaman11/internet/releases/latest'
+        } else {
+            "https://api.github.com/repos/iamaman11/internet/releases/tags/$ReleaseTag"
+        }
+        $metadata = Join-Path $stage 'release.json'
+        & $curl -fSL -sS --retry 0 --connect-timeout 8 --max-time 30 --output $metadata -- $releaseApi
+        if ($LASTEXITCODE -ne 0) { throw 'RELEASE_METADATA_DOWNLOAD_FAILED' }
+        $release = Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json
+        if ($release.draft -ne $false -or $release.prerelease -ne $false -or
+            $release.tag_name -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or
+            ($ReleaseTag -cne 'latest' -and $ReleaseTag -cne $release.tag_name)) {
+            throw 'RELEASE_IDENTITY_INVALID'
+        }
+        $ReleaseTag = [string]$release.tag_name
+        $asset = @($release.assets | Where-Object { $_.name -ceq 'internet-windows-x64.zip' })
+        if ($asset.Count -ne 1 -or $asset[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$') {
+            throw 'RELEASE_ASSET_DIGEST_UNAVAILABLE'
+        }
+        $digest = $asset[0].digest.Substring(7)
+        if ($ExpectedSha256 -and $ExpectedSha256 -ine $digest) {
+            throw 'RELEASE_EXPECTED_SHA256_MISMATCH'
+        }
+        $ExpectedSha256 = $digest
+        $PackagePath = Join-Path $stage 'internet-windows-x64.zip'
+        $uri = "https://github.com/iamaman11/internet/releases/download/$ReleaseTag/internet-windows-x64.zip"
         & $curl -fSL -sS --retry 0 --connect-timeout 8 --max-time 180 --output $PackagePath -- $uri
         if ($LASTEXITCODE -ne 0) {
             throw "PACKAGE_DOWNLOAD_FAILED_CURL_EXIT_$LASTEXITCODE"
         }
         if (-not (Test-Path -LiteralPath $PackagePath -PathType Leaf) -or
-            (Get-Item -LiteralPath $PackagePath).Length -le 0) {
-            throw 'PACKAGE_DOWNLOAD_EMPTY'
+            (Get-Item -LiteralPath $PackagePath).Length -ne [long]$asset[0].size) {
+            throw 'PACKAGE_DOWNLOAD_SIZE_MISMATCH'
         }
     }
     if (-not (Test-Path -LiteralPath $PackagePath -PathType Leaf)) {
         throw 'PACKAGE_NOT_FOUND'
     }
+    if ($ExpectedSha256 -and (Get-FileHash -LiteralPath $PackagePath -Algorithm SHA256).Hash -ine $ExpectedSha256) {
+        throw 'PACKAGE_OUTER_SHA256_MISMATCH'
+    }
     $extract = Join-Path $stage 'package'
     Expand-Archive -LiteralPath $PackagePath -DestinationPath $extract
     $manifest = Get-Content -LiteralPath (Join-Path $extract 'manifest.json') -Raw | ConvertFrom-Json
-    if ($manifest.schema -cne 'internet-release-v1' -or
-        $manifest.arch -cne 'windows-x64' -or $manifest.files.Count -ne $files.Count) {
+    if ($manifest.schema -cne 'internet-release-v2' -or
+        $manifest.arch -cne 'windows-x64' -or $manifest.files.Count -ne $files.Count -or
+        [string]$manifest.version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or
+        [string]$manifest.source_commit -cnotmatch '^[a-f0-9]{40}$') {
         throw 'PACKAGE_MANIFEST_INVALID'
+    }
+    $packageVersion = [string]$manifest.version
+    $sourceCommit = [string]$manifest.source_commit
+    if ($ReleaseTag -cne 'latest' -and $ReleaseTag -cne "v$packageVersion") {
+        throw 'PACKAGE_RELEASE_VERSION_MISMATCH'
     }
     foreach ($name in $files) {
         $entry = @($manifest.files | Where-Object { $_.path -ceq $name })
@@ -119,8 +150,11 @@ try {
     # Validate the candidate CLI before replacing a working executable.
     # A hard interruption after an atomic replacement then leaves a runnable
     # old or new CLI, not a binary that failed its own basic self-check.
-    & (Join-Path $extract 'internet.exe') help --json | Out-Null
+    $candidateHelp = & (Join-Path $extract 'internet.exe') help --json | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'PACKAGE_CLI_SELF_CHECK_FAILED' }
+    if ([string]$candidateHelp.version -cne $packageVersion) {
+        throw 'PACKAGE_CLI_VERSION_MISMATCH'
+    }
     if (Test-Path -LiteralPath $root) {
         if (Test-Path -LiteralPath $marker) {
             if ((Get-Content -LiteralPath $marker -Raw).Trim() -cne $owner) {
@@ -192,8 +226,10 @@ try {
             $written += $dest
         }
     }
-    & (Join-Path $root 'internet.exe') help --json | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'INSTALLED_CLI_SELF_CHECK_FAILED' }
+    $installedHelp = & (Join-Path $root 'internet.exe') help --json | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or [string]$installedHelp.version -cne $packageVersion) {
+        throw 'INSTALLED_CLI_SELF_CHECK_FAILED'
+    }
     # One native time trigger repeats every minute, indefinitely. Windows'
     # RestartOnFailure alone did not recover a forced process exit. IgnoreNew
     # prevents duplicates. Fresh install never launches a network process.
@@ -233,6 +269,18 @@ try {
     }
     Set-Content -LiteralPath $marker -Value $owner -NoNewline
     Write-Output 'INSTALL_FILES=PASS'
+    Write-Output "INSTALL_VERSION=$packageVersion"
+    Write-Output "INSTALL_SOURCE_COMMIT=$sourceCommit"
+    if (-not (Test-Path -LiteralPath (Join-Path $root 'config/sing-box.json') -PathType Leaf)) {
+        Write-Output 'INSTALL_CONFIGURATION=NOT_CONFIGURED'
+        if (Test-Path -LiteralPath 'C:\vault\vault.exe' -PathType Leaf) {
+            Write-Output 'INSTALL_VAULT=EXECUTABLE_PRESENT_NOT_VERIFIED'
+        } else {
+            Write-Output 'INSTALL_VAULT=EXECUTABLE_NOT_FOUND'
+        }
+    } else {
+        Write-Output 'INSTALL_CONFIGURATION=PRESENT_NOT_HEALTH_VERIFIED'
+    }
     Write-Output 'INSTALL_NETWORK_MUTATION=NONE'
     Write-Output 'NEXT_ACTION=C:\internet\internet.exe status --json'
     $success = $true

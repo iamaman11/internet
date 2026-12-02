@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$SingBoxExe,
-    [Parameter(Mandatory)][string]$Output
+    [Parameter(Mandatory)][string]$Output,
+    [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$SourceCommit
 )
 $ErrorActionPreference = 'Stop'
 $stage = Join-Path $env:RUNNER_TEMP ('internet-pkg-' + [guid]::NewGuid().ToString('N'))
@@ -19,6 +20,10 @@ $files = @(
 )
 try {
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
+    $help = & $Exe help --json | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or [string]$help.version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+        throw 'PACKAGE_VERSION_READBACK_FAILED'
+    }
     $manifest = @()
     foreach ($file in $files) {
         $path = Join-Path $stage $file.path
@@ -30,7 +35,7 @@ try {
             sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
         }
     }
-    @{ schema='internet-release-v1';arch='windows-x64';files=$manifest } |
+    @{ schema='internet-release-v2';arch='windows-x64';version=[string]$help.version;source_commit=$SourceCommit;files=$manifest } |
         ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $stage 'manifest.json') -Encoding utf8
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $Output -Force
 }
