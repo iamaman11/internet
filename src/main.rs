@@ -154,17 +154,25 @@ fn apply_route(target: Target, raw: &str) -> Result<Value, &'static str> {
               "runtime_confirmed":running,"next_action":if running {"internet diagnose"} else {"internet start"}}),
     )
 }
-fn configure_stdin() -> Result<Value, &'static str> {
+fn configure_stdin(auth_vm_ipv4: Option<&str>) -> Result<Value, &'static str> {
     if lifecycle::is_running()? {
         return Err("CONFIGURE_REQUIRES_STOP");
     }
+    const MAX_INPUT: usize = 512 * 1024;
     let mut input = Vec::new();
     io::stdin()
-        .take(512 * 1024)
+        .take((MAX_INPUT + 1) as u64)
         .read_to_end(&mut input)
         .map_err(|_| "CONFIG_STDIN_FAILED")?;
-    let c: Value = serde_json::from_slice(&input).map_err(|_| "CONFIG_JSON_INVALID")?;
+    if input.len() > MAX_INPUT {
+        return Err("CONFIG_STDIN_TOO_LARGE");
+    }
+    let c: Value = match auth_vm_ipv4 {
+        Some(ip) => internet::auth::render(&input, ip)?,
+        None => serde_json::from_slice(&input).map_err(|_| "CONFIG_JSON_INVALID")?,
+    };
     config::validate(&c)?;
+    let native = serde_json::to_vec(&c).map_err(|_| "CONFIG_SERIALIZE_FAILED")?;
     let path = config::installed();
     let dir = path.parent().ok_or("CONFIG_PATH_INVALID")?;
     config::protect_private_directory(dir)?;
@@ -175,8 +183,11 @@ fn configure_stdin() -> Result<Value, &'static str> {
             .create_new(true)
             .open(&temporary)
             .map_err(|_| "CONFIG_CHECK_CONFLICT")?;
-        file.write_all(&input)
-            .map_err(|_| "CONFIG_CHECK_WRITE_FAILED")?;
+        if file.write_all(&native).is_err() {
+            drop(file);
+            let _ = fs::remove_file(&temporary);
+            return Err("CONFIG_CHECK_WRITE_FAILED");
+        }
     }
     let result = lifecycle::native_check(&temporary);
     let _ = fs::remove_file(&temporary);
@@ -439,14 +450,15 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
             .map(|_| json!({"ok":true,"owner":"Windows Task Scheduler","observed":"stopped"})),
         ("restart", ["restart"]) => lifecycle::restart()
             .map(|_| json!({"ok":true,"owner":"Windows Task Scheduler","observed":"running"})),
-        ("configure", ["configure", "--stdin"]) => configure_stdin(),
+        ("configure", ["configure", "--stdin"]) => configure_stdin(None),
+        ("configure", ["configure", "--auth-stdin", ip]) => configure_stdin(Some(ip)),
         ("backup", ["backup", "export", path]) => backup_export(Path::new(path)),
         ("backup", ["backup", "verify", path]) => backup_verify(Path::new(path)),
         ("restore", ["restore", path]) => restore(Path::new(path)),
         ("help", _) | ("--help", _) => Ok(
             json!({"version":env!("CARGO_PKG_VERSION"),"commands":["status [--deep]","tree","inspect <id>","diagnose [id]",
             "route <direct-auto|direct-hysteria2|direct-vless|warp-auto|warp-hysteria2|warp-vless>",
-             "wsl route <same>","wsl tun <on|off|status|diagnose>","wsl tun dns setup (one-time native Ubuntu setup)","wsl sync (offline attach)","start","stop","restart","recover check (read-only)","recover (guarded one-shot restart)","configure --stdin",
+             "wsl route <same>","wsl tun <on|off|status|diagnose>","wsl tun dns setup (one-time native Ubuntu setup)","wsl sync (offline attach)","start","stop","restart","recover check (read-only)","recover (guarded one-shot restart)","configure --stdin","configure --auth-stdin <verified-public-ipv4>",
             "backup export <external-directory>","backup verify <directory>","restore <external-directory>",
              "windows-mode <normal|selected|all|status>",
              "tun <status|on|off>","selected-apps <status|on|off|add EXE|remove EXE>",

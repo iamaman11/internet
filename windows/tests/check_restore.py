@@ -84,8 +84,20 @@ def main():
         check(not CONFIG.exists(), "PRE_VAULT_RESTORE_CREATED_CONFIG")
         print("U2_FRESH_WINDOWS_PREFLIGHT_NO_VAULT=PASS", flush=True)
     # Fixture secrets never leave the disposable CI host.
-    native = build(generate(), "8.8.8.8")
-    cmd("configure", "--stdin", data=json.dumps(native).encode())
+    auth = generate()
+    native = build(auth, "8.8.8.8")
+    # Real native Rust renderer: compare the full installed config to the
+    # established Python reference using the SAME ephemeral fixture.
+    invalid = {**auth, "schema": "invalid"}
+    cmd("configure", "--auth-stdin", "8.8.8.8",
+        data=json.dumps(invalid).encode(), fail="AUTH_SCHEMA_INVALID")
+    check(not CONFIG.exists(), "INVALID_AUTH_CREATED_CONFIG")
+    cmd("configure", "--auth-stdin", "203.0.113.7",
+        data=json.dumps(auth).encode(), fail="VM_IPV4_INVALID")
+    check(not CONFIG.exists(), "INVALID_ENDPOINT_CREATED_CONFIG")
+    cmd("configure", "--auth-stdin", "8.8.8.8", data=json.dumps(auth).encode())
+    check(config() == native, "NATIVE_RENDERER_PARITY_FAILED")
+    print("U2_NATIVE_AUTH_RENDERER_PARITY=PASS", flush=True)
     check(routes() == ("direct-auto", "direct-auto"), "DEFAULT_ROUTES_INVALID")
     cmd("route", "warp-vless")
     cmd("wsl", "route", "direct-hysteria2")

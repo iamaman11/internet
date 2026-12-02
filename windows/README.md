@@ -41,6 +41,18 @@ it hands native configuration via stdin directly to `internet.exe configure
 user-visible log. It is necessary to verify `miu.alegria.by` TLS and all
 12 selector routes physically after configuration.
 
+## Native auth renderer (v0.2.8 development)
+
+The native Rust CLI now accepts the existing strict `internet-vm-auth-v1`
+record on protected stdin via `configure --auth-stdin <verified-public-ipv4>`.
+This is an internal trusted-child boundary, not a manual secret export step.
+It derives only Reality public keys using a pinned standard Curve25519 library,
+validates the address, and calls the existing native configuration owner.
+The disposable Windows package CI compares the whole installed config with the
+previous Python reference using ephemeral fixture auth. The Windows Vault
+invocation contract is still unverified; this renderer alone does **not**
+make the old restore script independent of WSL.
+
 ## Moving to a fresh Windows installation
 
 The existing Vault is transferred **separately**. INTERNET does **not**

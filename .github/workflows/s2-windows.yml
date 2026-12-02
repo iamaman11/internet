@@ -1,8 +1,7 @@
 name: S2 Windows candidate
 
-# PRs run scoped Linux/Windows tests without release builds or packaging.
-# The immutable release candidate and native installer matrix are explicitly
-# dispatched once after both implementation slices are ready.
+# Stacked PRs run scoped tests. Main-targeting PRs and explicit dispatch run
+# the complete Windows package/installer gate. No PR publishes a stable release.
 on:
   workflow_dispatch:
   pull_request:
@@ -46,6 +45,7 @@ jobs:
         run: python3 windows/tests/check_native.py
 
   windows-scoped:
+    if: github.event_name == 'pull_request' && github.event.pull_request.base.ref != 'main'
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -63,10 +63,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'WINDOWS_SCOPED_TEST_FAILED' }
 
   windows-package:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.base.ref == 'main'
     runs-on: windows-latest
     timeout-minutes: 15
-    needs: linux-contract
     steps:
       - uses: actions/checkout@v4
         with:
