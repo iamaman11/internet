@@ -1,4 +1,4 @@
-name: Publish INTERNET v0.2.8
+name: Publish INTERNET v0.2.9
 on:
   workflow_dispatch:
   push:
@@ -12,11 +12,11 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: internet-v028-release
+  group: internet-v029-release
   cancel-in-progress: false
 jobs:
   publish:
-    if: github.repository == 'iamaman11/internet' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.id == 46852429687)
+    if: github.repository == 'iamaman11/internet' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.id == 46873343495)
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -24,9 +24,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      SOURCE_SHA: d9b17eafb26982ef10e231b551ab9b41cbc23cd2
-      SOURCE_RUN: '46852429687'
-      TAG: v0.2.8
+      SOURCE_SHA: 6f70f871621942ef92e4a17a22b3024b985c96b1
+      SOURCE_RUN: '46873343495'
+      TAG: v0.2.9
     steps:
       - name: Gate exact successful main artifact
         id: gate
@@ -77,7 +77,7 @@ jobs:
           else
             refs=$(git ls-remote --tags "https://github.com/$GH_REPO.git" "refs/tags/$TAG" "refs/tags/$TAG^{}")
             test -z "$refs"
-            printf 'Native Windows installer and restore through the existing Vault. No Python or Ubuntu runtime.\n\nSource: %s\nVerified main CI: https://github.com/%s/actions/runs/%s\nPhysical Windows/Vault/HTTPS acceptance remains open in issue #8.\n' "$SOURCE_SHA" "$GH_REPO" "$SOURCE_RUN" > notes.md
+            printf 'Windows TUN activation, explicit mode changes and guarded recovery no longer require WindowsAdminMCP. Native Windows installer and Vault restore unchanged. No Python or Ubuntu runtime.\n\nSource: %s\nVerified main CI: https://github.com/%s/actions/runs/%s\nPhysical standalone Windows TUN/HTTPS acceptance remains open in issue #8.\n' "$SOURCE_SHA" "$GH_REPO" "$SOURCE_RUN" > notes.md
             gh release create "$TAG" internet-windows-x64.zip install.ps1 release-receipt.json --target "$SOURCE_SHA" --title "INTERNET $TAG" --notes-file notes.md --draft
             fetch_release > release.json
             jq -e --arg sha "$SOURCE_SHA" '.draft == true and .prerelease == false and .target_commitish == $sha' release.json >/dev/null
