@@ -90,7 +90,7 @@ fn menu_uses_one_column_and_explains_full_tun_scope() {
     let normalized = stdout.replace("\r\n", "\n");
     assert!(
         normalized
-            .contains("1. ALL Windows TUN-captured traffic -> VM (DIRECT; control IP exclusions)")
+            .contains("1. ALL Windows TUN-captured traffic -> VM (DIRECT; upstream VM IP excluded)")
     );
     assert!(!normalized.contains("4. Choose DIRECT / WARP route"));
     assert!(normalized.contains("2. Choose an actually running Windows application"));

@@ -462,45 +462,25 @@ mod tests {
     fn s4_native_tun_render_preserves_two_proxy_selectors_and_rejects_drift() {
         use crate::tun::{Settings, Switch, list_change, render_native, toggle_state};
         let initial = fixture();
-        let control: std::net::Ipv4Addr = "64.176.74.54".parse().unwrap();
         let off = Settings::default();
-        assert_eq!(render_native(&initial, &off, &[]).unwrap(), initial);
+        assert_eq!(render_native(&initial, &off).unwrap(), initial);
         let with_app = list_change(&off, true, "firefox.exe").unwrap();
         let with_apps = toggle_state(&with_app, Switch::SelectedApps, true).unwrap();
         let active = toggle_state(&with_apps, Switch::ManagedTun, true).unwrap();
         let all_traffic = toggle_state(&off, Switch::ManagedTun, true).unwrap();
-        let all_native = render_native(&initial, &all_traffic, &[control]).unwrap();
-        // A single shared VM/control IP is safe when the actual control
-        // socket is physically routed outside the TUN (Windows preflight).
-        let shared: std::net::Ipv4Addr = "64.176.74.102".parse().unwrap();
-        let shared_native = render_native(&initial, &all_traffic, &[shared]).unwrap();
+        let all_native = render_native(&initial, &all_traffic).unwrap();
         assert_eq!(
-            shared_native["inbounds"][2]["route_exclude_address"],
+            all_native["inbounds"][2]["route_exclude_address"],
             serde_json::json!(["64.176.74.102/32"])
         );
-        validate(&shared_native).unwrap();
-        let selected_shared = render_native(&initial, &active, &[shared]).unwrap();
-        validate(&selected_shared).unwrap();
-        assert_eq!(
-            render_native(&initial, &active, &[]).unwrap_err(),
-            "TUN_CONTROL_NOT_CONNECTED"
-        );
-        let invalid_control: std::net::Ipv4Addr = "10.0.0.10".parse().unwrap();
-        assert_eq!(
-            render_native(&initial, &active, &[invalid_control]),
-            Err("TUN_CONTROL_IP_UNSAFE")
-        );
+        validate(&all_native).unwrap();
         assert_eq!(all_native["route"]["rules"].as_array().unwrap().len(), 4);
         assert_eq!(
             all_native["route"]["rules"][2]["rule_set"],
             serde_json::json!(["internet-selected-apps"])
         );
 
-        assert_eq!(
-            render_native(&initial, &active, &[]).unwrap_err(),
-            "TUN_CONTROL_NOT_CONNECTED"
-        );
-        let tun = render_native(&initial, &active, &[control]).unwrap();
+        let tun = render_native(&initial, &active).unwrap();
         // ALL and SELECTED share the same native graph; only the watched
         // source rule-set contents change. No sing-box restart is required.
         assert_eq!(all_native, tun);
@@ -515,14 +495,22 @@ mod tests {
         assert_eq!(selected(&tun, Target::Wsl).unwrap(), Route::DirectAuto);
         let changed = with_selected(&tun, Target::Desktop, Route::WarpVless).unwrap();
         assert_eq!(selected(&changed, Target::Wsl).unwrap(), Route::DirectAuto);
-        let restored = render_native(&tun, &off, &[]).unwrap();
+        let restored = render_native(&tun, &off).unwrap();
         assert_eq!(restored, initial);
+        // Existing v0.2.8 configurations can be read and normalized without
+        // requiring the retired control endpoint to exist.
+        let mut legacy = tun.clone();
+        legacy["inbounds"][2]["route_exclude_address"] =
+            serde_json::json!(["64.176.74.102/32", "64.176.74.54/32"]);
+        validate(&legacy).unwrap();
+        assert_eq!(render_native(&legacy, &active).unwrap(), tun);
+        assert_eq!(render_native(&legacy, &off).unwrap(), initial);
         let mut bad = tun.clone();
         bad["inbounds"][2]
             .as_object_mut()
             .unwrap()
             .remove("route_exclude_address");
-        assert_eq!(validate(&bad), Err("TUN_CONTROL_EXCLUSION_MISSING"));
+        assert_eq!(validate(&bad), Err("TUN_ROUTE_EXCLUSION_MISSING"));
         let mut bad = tun.clone();
         bad["route"]["rules"][3]["outbound"] = "desktop-selector".into();
         assert_eq!(validate(&bad), Err("TUN_HOT_RULESET_INVALID"));
@@ -596,14 +584,13 @@ mod tests {
         );
         assert_eq!(selected(&updated, Target::Wsl).unwrap(), Route::WarpAuto);
         let original_rules = with_wg["route"]["rules"].as_array().unwrap().len();
-        let controls: std::net::Ipv4Addr = "64.176.74.102".parse().unwrap();
         let all = crate::tun::toggle_state(
             &crate::tun::Settings::default(),
             crate::tun::Switch::ManagedTun,
             true,
         )
         .unwrap();
-        let all_native = crate::tun::render_native(&with_wg, &all, &[controls]).unwrap();
+        let all_native = crate::tun::render_native(&with_wg, &all).unwrap();
         validate(&all_native).unwrap();
         assert_eq!(all_native["endpoints"], with_wg["endpoints"]);
         assert_eq!(
@@ -617,7 +604,7 @@ mod tests {
         );
         assert_eq!(all_native["route"]["auto_detect_interface"], true);
         let restored =
-            crate::tun::render_native(&all_native, &crate::tun::Settings::default(), &[]).unwrap();
+            crate::tun::render_native(&all_native, &crate::tun::Settings::default()).unwrap();
         assert_eq!(restored, with_wg);
         let mut malformed = with_wg.clone();
         malformed["endpoints"][0]["listen_port"] = serde_json::json!(43912);

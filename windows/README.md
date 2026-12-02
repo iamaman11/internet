@@ -12,7 +12,7 @@ creates persistence, services or scheduler entries.
 
 The candidate workflow emits `internet-windows-x64.zip`, `install.ps1` and
 `release-receipt.json` (version, exact Git commit, CI run, both SHA-256 values).
-The v0.2.8 installer resolves a stable Release tag through GitHub, verifies the
+The v0.2.9 installer resolves a stable Release tag through GitHub, verifies the
 independently reported asset size and SHA-256 before extraction, and checks
 the manifest version/commit plus actual CLI version. An explicit tag pins
 the version. Offline `-PackagePath` may be paired with the independently
@@ -85,7 +85,7 @@ On the new Windows, as administrator:
 3. Download the official matching Release installer, run as administrator:
 
 ```powershell
-.\install.ps1 -ReleaseTag v0.2.8 -VmIpv4 '<verified-current-VM-IPv4>'
+.\install.ps1 -ReleaseTag v0.2.9 -VmIpv4 '<verified-current-VM-IPv4>'
 ```
 
 The single installer invocation verifies the package, installs the native
@@ -103,9 +103,14 @@ Do not repeat the bootstrap blindly after an interrupted restore. If native
 configuration now exists, inspect it and continue with `internet restore`
 only after verifying ownership; the script refuses to overwrite it.
 
-Only **after** confirming the independent control route, explicitly run
-`internet start`, test HTTPS/VM IPv4, and activate `internet tun on` if the
-saved mode requires it. Review exact EXE paths in menu item 2 before enabling
+Explicitly run `internet start`, test HTTPS/VM IPv4, and activate
+`internet tun on` if the saved mode requires it. INTERNET does not require
+WindowsAdminMCP, a remote-control process, or an active control connection
+to start, change Windows mode, or recover its own dataplane. Remote callers
+are responsible for their own connection continuity during explicit network
+changes. New TUN configurations exclude only the upstream VM IPv4 to avoid
+a routing loop. Existing v0.2.8 exclusions remain readable; a normal OFF/ON
+transition generates the new native graph. No extra autonomous mode. Review exact EXE paths in menu item 2 before enabling
 Selected Applications. WSL kernel WireGuard needs its **separately restored
 native runtime keys**, current NAT peer/firewall provisioning (`internet wsl
 sync` while Windows Task is stopped), and an independent `wsl tun on` check;
@@ -129,7 +134,7 @@ No firewall or NAT modification is permitted as a silent workaround.
 No S2 `PHYSICAL_PASS` until the packaged EXE is installed on the actual
 Windows host, native Task Scheduler works after CLI exit, each route's egress
 and selectors are verified, repeat install NOOP, failed update rolls back,
-Vault-backed scoped restore succeeds, and OpenAI control stays connected.
+Vault-backed scoped restore succeeds, and real HTTPS egress is confirmed without any required remote-control client.
 Actual clean Windows reinstall on a second host remains NOT_TESTED.
 
 ## WSL WireGuard desired state after Ubuntu restart

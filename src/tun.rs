@@ -1,5 +1,5 @@
 //! S4: Rust owns only desired toggle state. Native sing-box owns actual routes.
-//! No TUN activation until Windows control independence and routing semantics are proven.
+//! TUN activation depends only on INTERNET's native configuration and runtime.
 use crate::{
     config,
     model::{Diagnostic, Health},
@@ -40,7 +40,7 @@ fn native_path_pattern(path: &str) -> String {
 fn rules_source(state: &Settings) -> Value {
     // A shared native local rule-set represents both ALL and SELECTED while
     // Windows TUN stays up. Switching the rule-set does not restart sing-box
-    // or interrupt the MCP-over-TUN control connection.
+    // or interrupt existing network connections.
     if state.managed_tun && !state.selected_apps {
         return json!({"version":3,"rules":[{"network":["tcp","udp","icmp"]}]});
     }
@@ -333,7 +333,7 @@ pub fn validate_native(c: &Value, on: bool) -> Result<(), &'static str> {
     let mut shape = t.as_object().ok_or("TUN_INBOUND_UNSAFE")?.clone();
     let addresses = shape
         .remove("route_exclude_address")
-        .ok_or("TUN_CONTROL_EXCLUSION_MISSING")?;
+        .ok_or("TUN_ROUTE_EXCLUSION_MISSING")?;
     if Value::Object(shape)
         != json!({"type":"tun","tag":"windows-tun",
         "interface_name":"internet-tun","address":["172.29.241.1/30"],
@@ -343,9 +343,11 @@ pub fn validate_native(c: &Value, on: bool) -> Result<(), &'static str> {
     }
     let addresses = addresses
         .as_array()
-        .ok_or("TUN_CONTROL_EXCLUSION_INVALID")?;
+        .ok_or("TUN_ROUTE_EXCLUSION_INVALID")?;
+    // Read legacy v0.2.8 owned configs with extra IPv4 exclusions so they
+    // can be disabled or re-rendered. New configs emit only the upstream VM.
     if addresses.is_empty() || addresses.len() > 9 {
-        return Err("TUN_CONTROL_EXCLUSION_INVALID");
+        return Err("TUN_ROUTE_EXCLUSION_INVALID");
     }
     let vm = c["outbounds"][0]["server"]
         .as_str()
@@ -358,16 +360,16 @@ pub fn validate_native(c: &Value, on: bool) -> Result<(), &'static str> {
         let ip: Ipv4Addr = value
             .as_str()
             .and_then(|s| s.strip_suffix("/32"))
-            .ok_or("TUN_CONTROL_EXCLUSION_INVALID")?
+            .ok_or("TUN_ROUTE_EXCLUSION_INVALID")?
             .parse()
-            .map_err(|_| "TUN_CONTROL_EXCLUSION_INVALID")?;
+            .map_err(|_| "TUN_ROUTE_EXCLUSION_INVALID")?;
         if ip.is_private()
             || ip.is_loopback()
             || ip.is_unspecified()
             || ip.is_link_local()
             || !uniq.insert(ip)
         {
-            return Err("TUN_CONTROL_EXCLUSION_INVALID");
+            return Err("TUN_ROUTE_EXCLUSION_INVALID");
         }
     }
     if c.pointer("/route/auto_detect_interface") != Some(&Value::Bool(true))
@@ -421,11 +423,7 @@ pub fn validate_native(c: &Value, on: bool) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn render_native(
-    original: &Value,
-    selected: &Settings,
-    control: &[Ipv4Addr],
-) -> Result<Value, &'static str> {
+pub fn render_native(original: &Value, selected: &Settings) -> Result<Value, &'static str> {
     validate(selected)?;
     config::validate(original)?;
     // A native Windows TUN mode change must preserve the independent WSL WG ingress.
@@ -450,24 +448,14 @@ pub fn render_native(
         config::validate(&merged)?;
         return Ok(merged);
     }
-    if control.is_empty() || control.len() > 8 {
-        return Err("TUN_CONTROL_NOT_CONNECTED");
-    }
     let vm: Ipv4Addr = c["outbounds"][0]["server"]
         .as_str()
         .ok_or("TUN_VM_UNAVAILABLE")?
         .parse()
         .map_err(|_| "TUN_VM_UNAVAILABLE")?;
-    let mut exclusions = vec![vm];
-    for ip in control {
-        if ip.is_private() || ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
-            return Err("TUN_CONTROL_IP_UNSAFE");
-        }
-        if !exclusions.contains(ip) {
-            exclusions.push(*ip)
-        }
-    }
-    let cidrs: Vec<String> = exclusions.iter().map(|ip| format!("{ip}/32")).collect();
+    // Exclude the owned upstream VM to prevent the dataplane routing into itself.
+    // No application/process/socket inventory is needed to render Windows TUN.
+    let cidrs = [format!("{vm}/32")];
     c["inbounds"].as_array_mut().unwrap().push(json!({
         "type":"tun","tag":"windows-tun","interface_name":"internet-tun",
         "address":["172.29.241.1/30"],"mtu":1500,
@@ -899,112 +887,8 @@ pub fn app_diagnose(raw: &str) -> Result<Value, &'static str> {
     )
 }
 
-#[cfg(windows)]
-fn control_endpoints() -> Result<Vec<Ipv4Addr>, &'static str> {
-    use std::{
-        io::Read,
-        process::Stdio,
-        thread,
-        time::{Duration, Instant},
-    };
-    // Distinct IP addresses do not prove independent routing: the Windows
-    // Admin MCP control endpoint may legitimately be the same Vultr VM as
-    // the data plane. Verify the established control socket uses the native
-    // physical interface and source address before preparing TUN exclusions.
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-$p = @(Get-CimInstance Win32_Process -Filter "Name='tunnel-client-runtime.exe'" |
-    Where-Object {$_.ExecutablePath -like '*\WindowsAdminMCP\client\tunnel-client-runtime.exe'})
-if ($p.Count -ne 1) { exit 5 }
-$sockets = @(Get-NetTCPConnection -State Established -ErrorAction Stop |
-    Where-Object {$_.OwningProcess -eq $p[0].ProcessId})
-if ($sockets.Count -eq 0) { exit 6 }
-foreach ($socket in $sockets) {
-    $route = @(Find-NetRoute -RemoteIPAddress $socket.RemoteAddress -ErrorAction Stop)
-    $source = @($route | Where-Object {$null -ne $_.PSObject.Properties['IPAddress']})
-    $next = @($route | Where-Object {$null -ne $_.PSObject.Properties['DestinationPrefix']})
-    if ($source.Count -ne 1 -or $next.Count -lt 1) { exit 9 }
-    if ($source[0].IPAddress -ne $socket.LocalAddress -or
-        $source[0].InterfaceAlias -eq 'internet-tun' -or
-        $next[0].InterfaceAlias -ne $source[0].InterfaceAlias) { exit 9 }
-    $socket.RemoteAddress
-}
-"#;
-    let mut child = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "TUN_CONTROL_QUERY_FAILED")?;
-    let deadline = Instant::now() + Duration::from_millis(3500);
-    let output = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err(if status.code() == Some(9) {
-                        "TUN_CONTROL_ROUTE_NOT_DIRECT"
-                    } else {
-                        "TUN_CONTROL_NOT_CONNECTED"
-                    });
-                }
-                let mut output = Vec::new();
-                child
-                    .stdout
-                    .take()
-                    .ok_or("TUN_CONTROL_QUERY_FAILED")?
-                    .take(1025)
-                    .read_to_end(&mut output)
-                    .map_err(|_| "TUN_CONTROL_QUERY_FAILED")?;
-                if output.len() > 1024 {
-                    return Err("TUN_CONTROL_QUERY_FAILED");
-                }
-                break output;
-            }
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("TUN_CONTROL_QUERY_TIMEOUT");
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("TUN_CONTROL_QUERY_FAILED");
-            }
-        }
-    };
-    let text = String::from_utf8(output).map_err(|_| "TUN_CONTROL_QUERY_FAILED")?;
-    let mut ips = Vec::new();
-    for line in text.lines() {
-        let ip: Ipv4Addr = line.trim().parse().map_err(|_| "TUN_CONTROL_IP_UNSAFE")?;
-        if ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
-            return Err("TUN_CONTROL_IP_UNSAFE");
-        }
-        if !ips.contains(&ip) {
-            ips.push(ip)
-        }
-    }
-    if ips.is_empty() || ips.len() > 8 {
-        return Err("TUN_CONTROL_NOT_CONNECTED");
-    }
-    Ok(ips)
-}
-#[cfg(not(windows))]
-fn control_endpoints() -> Result<Vec<Ipv4Addr>, &'static str> {
-    Err("WINDOWS_ONLY")
-}
-
-/// A recovery may interrupt the owned dataplane only if the existing native
-/// WindowsAdminMCP control socket is independently routed over the physical
-/// interface. A shared remote VM address alone is insufficient proof.
-#[cfg(windows)]
-pub(crate) fn recovery_control_independent() -> Result<(), &'static str> {
-    control_endpoints().map(|_| ())
-}
-
-/// A managed TUN restart can interrupt other programs even when the MCP
-/// control socket is independent. Refuse an active selected-app TCP session;
+/// A managed TUN recovery can interrupt other programs.
+/// Refuse an active selected-app TCP session;
 /// this is a generic exact-EXE inventory, not a Chrome/Nord/Codex blacklist.
 /// No claim is made about unobservable UDP/IPv6 or foreign shared brokers.
 #[cfg(windows)]
@@ -1040,8 +924,6 @@ try {
       } elseif ($name -ieq $rule) { $matched = $true }
     }
     if (-not $matched) { continue }
-    # This one exact native control client was checked independently above.
-    if ($exe -like '*\WindowsAdminMCP\client\tunnel-client-runtime.exe') { continue }
     if (@($tcp | Where-Object {$_.OwningProcess -eq $p.ProcessId}).Count -gt 0) { exit 10 }
   }
   exit 0
@@ -1255,7 +1137,7 @@ fn persist(
         let route_update = desktop_route.filter(|route| *route != previous_route);
         let file_update = rules_source(old) != rules_source(next);
         // Selector PUT and file-watch reload do not stop the sole native
-        // dataplane. Neither this process nor MCP needs a detached supervisor.
+        // dataplane. No detached supervisor is needed.
         let applied = (|| -> Result<(), &'static str> {
             if let Some(route) = route_update {
                 crate::selector::select(
@@ -1305,7 +1187,7 @@ fn persist(
             "applications":next.applications,"singbox_restarted":false,
             "hot_reload":"NATIVE_FILE_WATCHER","runtime_confirmed":false,
             "egress":"NOT_TESTED_BY_APPLY",
-            "next_action":"Verify new Windows HTTPS flows and MCP path"}));
+            "next_action":"Verify new Windows HTTPS flows"}));
     }
     let needs_restart = configured || old.managed_tun || next.managed_tun || route_changed;
     if !needs_restart {
@@ -1315,23 +1197,15 @@ fn persist(
         if !crate::lifecycle::is_running()? {
             return Err("TUN_TASK_NOT_RUNNING");
         }
-        let ips = if next.managed_tun {
-            control_endpoints()?
-        } else {
-            vec![]
-        };
-        let updated = render_native(&planned, next, &ips)?;
+        let updated = render_native(&planned, next)?;
         if next.managed_tun {
             write_hot_rules(next)?;
         }
         candidate_check(&updated)?;
         if updated != current {
-            // A live TUN may carry our sole remote MCP control session.
-            // Never kill that dataplane synchronously: ALL/SELECTED already
-            // use native hot rules above; other transitions fail closed.
-            if configured && crate::lifecycle::is_running()? {
-                control_endpoints()?;
-            }
+            // An explicit mode change may interrupt active connections.
+            // ALL/SELECTED already use native hot rules above. Remote callers
+            // own their transport and must arrange safe maintenance themselves.
             if crate::lifecycle::stop().is_err() {
                 let _ = crate::lifecycle::start();
                 return Err("TUN_STOP_UNCONFIRMED");
