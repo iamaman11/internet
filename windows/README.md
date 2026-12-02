@@ -26,45 +26,26 @@ Once a release is published, run the official `install.ps1` with the
 same-tag GitHub Release or the offline `-PackagePath`. No Rust, Git or GitHub
 CLI is necessary on the target Windows.
 
-## Existing secret store, no new secret service
+## Existing native Vault, no new secret service
 
-With WSL Ubuntu and the **full** portable Secret Vault folder (including
-`vault/` and `keys/`) restored to its existing path, use the vault's
-`doctor`/`status`/`inspect`/`verify` before binding credentials.
-Before the Vault-backed configuration step, obtain the **current IPv4** by
-authenticated Vultr readback of the exact INTERNET VM UUID and supply it as
-INTERNET_VM_IPV4 to the trusted child. A missing/private/invalid IPv4 fails
-closed; no previous VM address is embedded in the renderer or Rust validator.
-The four native outbound endpoints must match one public IPv4. This input is
-configuration (not a secret), not a new discovery service or state store.
+Restore the existing native Vault at C:\vault using its supported full backup.
+The confirmed Windows CLI supports `doctor --json`, `inspect NAME --json` and
+`run-stdin --field value --json NAME -- COMMAND...`.
+The existing record internet.vm.dataplane-auth has field value, described metadata
+and resource identity 2639d7c9-89f1-4381-a8b2-e1c3c69ef0d6.
+The restore script verifies the local Vault and metadata card before requesting
+the selected field. Vault directly pipes it to the native Rust restore child.
+No credentials are exported to PowerShell, command arguments, or temporary files.
+The native Rust renderer validates the existing auth schema, derives Reality
+public keys and restores the two selectors and chosen apps with TUN inactive.
+The script independently verifies actual native configuration and Task state.
+No Python, Git, Rust or Ubuntu is required on the target Windows.
 
-The trusted child `windows/configure_from_vault.py` consumes the existing
-`internet.vm.dataplane-auth` record through `secret-vault run-file`;
-it hands native configuration via stdin directly to `internet.exe configure
---stdin`. Never display the generated native JSON or pipe it through a
-user-visible log. It is necessary to verify `miu.alegria.by` TLS and all
-12 selector routes physically after configuration.
-
-## Native auth renderer (v0.2.8 development)
-
-The native Rust CLI now accepts the existing strict `internet-vm-auth-v1`
-record on protected stdin via
-`restore <directory> --auth-stdin <verified-public-ipv4>`.
-This is an internal trusted-child boundary, not a manual secret export step.
-It validates the saved settings first, requires the existing native Task to be
-disabled and no previous configuration, derives only Reality public keys using
-a pinned standard Curve25519 library, validates the address, and restores both
-configuration and selected apps with TUN inactive using the existing owners.
-An interrupted or repeated fresh restore is explicitly refused.
-The disposable Windows package CI compares the whole installed config with the
-previous Python reference using ephemeral fixture auth. The Windows Vault
-invocation contract is still unverified; this renderer alone does **not**
-make the old restore script independent of WSL. The old bridge remains only
-until the native Vault contract is confirmed. Do not publish v0.2.8 as a
-complete native migration release before that integration passes.
-Windows restore CI runs the installed CLI with a native-only PATH;
-Python creates fake auth and independently compares output. This does not
-claim that the real native Vault has been tested.
+Before installation, obtain the current IPv4 by authenticated Vultr readback of
+the exact VM identity above; pass it as the non-secret VmIpv4 parameter. Do not
+reuse a historical IP or infer the provider identity from DNS. The actual
+native Vault child invocation and HTTPS egress remain physical acceptance
+checks; CI only uses disposable synthetic auth.
 
 ## Moving to a fresh Windows installation
 
@@ -96,31 +77,25 @@ recovery snapshot**, not continuous synchronization with the running machine.
 
 On the new Windows, as administrator:
 
-1. Download the official `install.ps1` and matching Release ZIP from GitHub,
-   or use `install.ps1 -PackagePath <verified-local-zip>` offline. Installation
-   leaves Windows TUN and the sing-box Task **inactive**.
-2. Restore your existing WSL Ubuntu/Secret Vault using its own supported
-   procedure, including `vault/` and `keys/`. Ensure its `doctor --json` reports
-   healthy. This is not done by INTERNET and requires your separately carried
-   Vault backup.
-3. Obtain the *current* public INTERNET VM IPv4 from an authenticated Vultr
-   readback of the exact VM identity; never infer it from a historical IP.
-4. Run the thin orchestration script from the verified installation; it uses
-   the GitHub-packaged settings automatically:
+1. Transfer the existing native C:\vault separately by its supported full
+   backup/restore procedure; check its doctor and metadata-only inspect.
+2. Obtain the current public VM IPv4 by authenticated Vultr readback.
+3. Download the official matching Release installer, run as administrator:
 
 ```powershell
-& 'C:\internet\windows\restore.ps1' -VmIpv4 '<current-VM-IPv4>'
+.\install.ps1 -ReleaseTag v0.2.8 -VmIpv4 '<verified-current-VM-IPv4>'
 ```
 
-The script verifies settings with the Rust CLI **before** invoking the Vault,
-then invokes the existing `secret-vault run-file --require-complete` with the
-trusted Python child, calls Rust `configure --stdin` and `restore`, and returns
-`INTERNET_RESTORE=PASS` only after the inactive settings readback. Credentials
-never enter PowerShell, CLI arguments, GitHub or the settings backup. For a
-Vault installed in another location, supply `-VaultCli <absolute-WSL-path>`;
-if the distro is not named `Ubuntu`, supply `-WslDistribution <name>`.
-To restore a newer externally saved snapshot instead of the GitHub-packaged
-one, use `-SettingsDirectory <directory>` explicitly.
+The single installer invocation verifies the package, installs the native
+binaries, and calls the packaged restore script with GitHub settings. No
+network process starts. For a previously installed but unconfigured host,
+the same command completes restore on the unchanged install. For offline
+installation supply -PackagePath and the independently verified -ExpectedSha256.
+A non-default existing native Vault executable can be specified by absolute
+-VaultCli. No additional Vault storage or encryption is introduced.
+An install without VmIpv4 deliberately installs files only, not a configured
+network. If restore fails, the verified installed files remain; inspect state
+before attempting further actions.
 
 Do not repeat the bootstrap blindly after an interrupted restore. If native
 configuration now exists, inspect it and continue with `internet restore`

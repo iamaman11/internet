@@ -3,15 +3,16 @@
 param(
     [string]$PackagePath,
     [string]$ReleaseTag = 'latest',
-    [string]$ExpectedSha256
+    [string]$ExpectedSha256,
+    [string]$VmIpv4,
+    [string]$VaultCli = 'C:\vault\vault.exe'
 )
 $ErrorActionPreference = 'Stop'
 $root = 'C:\internet'
 $marker = Join-Path $root '.internet-owned'
 $owner = 'iamaman11/internet:s2-windows-x64'
 $files = @('internet.exe','sing-box.exe','windows/menu.ps1','windows/restore.ps1',
-           'settings/internet-settings.json',
-           'windows/configure_from_vault.py','windows/proxies.py','vm/tools/render_runtime.py')
+           'settings/internet-settings.json')
 $stage = Join-Path $env:TEMP ('internet-install-' + [guid]::NewGuid().ToString('N'))
 $backups = @()
 $written = @()
@@ -194,6 +195,9 @@ try {
         $taskOwned -and -not $taskPolicyNeedsUpdate) {
         Write-Output 'INSTALL_NOOP=PASS'
         $success = $true
+        if ($VmIpv4) {
+            & (Join-Path $root 'windows/restore.ps1') -VmIpv4 $VmIpv4 -VaultCli $VaultCli
+        }
         return
     }
     $live = @(Get-CimInstance Win32_Process -Filter "Name='sing-box.exe'")
@@ -284,6 +288,11 @@ try {
     Write-Output 'INSTALL_NETWORK_MUTATION=NONE'
     Write-Output 'NEXT_ACTION=C:\internet\internet.exe status --json'
     $success = $true
+    # Keep a verified installation if restore fails. Never undo installed
+    # files or retry credential consumption after an uncertain restore.
+    if ($VmIpv4) {
+        & (Join-Path $root 'windows/restore.ps1') -VmIpv4 $VmIpv4 -VaultCli $VaultCli
+    }
 }
 finally {
     if (-not $success) {

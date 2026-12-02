@@ -77,6 +77,21 @@ try {
         throw 'CANONICAL_SETTINGS_PRE_VAULT_VERIFICATION_FAILED'
     }
     'GITHUB_CANONICAL_SETTINGS_BUNDLED=PASS'
+    if ($bundledCheck.applications -ne 23 -or
+        @(Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.py').Count -ne 0) {
+        throw 'NATIVE_PACKAGE_SCOPE_INVALID'
+    }
+    $failed=$false
+    try {
+        & (Join-Path $root 'windows/restore.ps1') -VmIpv4 '8.8.8.8' -VaultCli (Join-Path $stage 'missing-vault.exe') | Out-Null
+    } catch {
+        if ($_.Exception.Message -cne 'RESTORE_NATIVE_VAULT_NOT_FOUND') { throw }
+        $failed=$true
+    }
+    if (-not $failed -or (Test-Path -LiteralPath (Join-Path $root 'config/sing-box.json'))) {
+        throw 'MISSING_VAULT_MUTATED_STATE'
+    }
+    'NATIVE_VAULT_ABSENT_NO_NETWORK=PASS'
     $failed=$false
     try {
         & ./windows/restore.ps1 -VmIpv4 'not-an-ip' | Out-Null

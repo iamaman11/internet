@@ -13,10 +13,7 @@ $files = @(
     @{path='sing-box.exe';source=$SingBoxExe},
     @{path='windows/menu.ps1';source='windows/menu.ps1'},
     @{path='windows/restore.ps1';source='windows/restore.ps1'},
-    @{path='settings/internet-settings.json';source='settings/internet-settings.json'},
-    @{path='windows/configure_from_vault.py';source='windows/configure_from_vault.py'},
-    @{path='windows/proxies.py';source='windows/proxies.py'},
-    @{path='vm/tools/render_runtime.py';source='vm/tools/render_runtime.py'}
+    @{path='settings/internet-settings.json';source='settings/internet-settings.json'}
 )
 try {
     New-Item -ItemType Directory -Path $stage -Force | Out-Null

@@ -406,6 +406,34 @@ fn restore(dir: &Path, auth_vm_ipv4: Option<&str>) -> Result<Value, &'static str
         "network_mutation":"NONE",
         "next_action":"Start and verify proxy-only first; use internet tun on explicitly if needed"}))
 }
+/// Read-only confirmation after the native Vault child returns. Never read
+/// the credential record again; check the owned native config and saved choices.
+fn verify_fresh_restore(dir: &Path, vm_ip: &str) -> Result<Value, &'static str> {
+    let endpoint = internet::auth::public_ipv4(vm_ip)?.to_string();
+    lifecycle::require_fresh_restore_task()?;
+    let (desktop, wsl, mut expected) = read_backup(dir)?;
+    let c = config::read(&config::installed())?;
+    expected.managed_tun = false;
+    if c["inbounds"].as_array().is_none_or(|a| a.len() != 2)
+        || c.get("endpoints").is_some()
+        || c["outbounds"][0]["server"] != endpoint
+        || config::selected(&c, Target::Desktop)? != desktop
+        || config::selected(&c, Target::Wsl)? != wsl
+        || tun::read_at(&tun::path())? != expected
+    {
+        return Err("RESTORE_NATIVE_READBACK_MISMATCH");
+    }
+    lifecycle::native_check(&config::installed())?;
+    lifecycle::require_fresh_restore_task()?;
+    let exact_paths = expected
+        .applications
+        .iter()
+        .filter(|a| a.contains('\\'))
+        .count();
+    Ok(json!({"ok":true,"managed_tun_restored":false,"native_check":"PASS",
+        "network_mutation":"NONE","exact_paths_to_review":exact_paths}))
+}
+
 fn execute(args: &[String], json_mode: bool) -> i32 {
     let a: Vec<&str> = args
         .iter()
@@ -504,13 +532,14 @@ fn execute(args: &[String], json_mode: bool) -> i32 {
         ("configure", ["configure", "--stdin"]) => configure_stdin(),
         ("backup", ["backup", "export", path]) => backup_export(Path::new(path)),
         ("backup", ["backup", "verify", path]) => backup_verify(Path::new(path)),
+        ("restore", ["restore", "verify", path, ip]) => verify_fresh_restore(Path::new(path), ip),
         ("restore", ["restore", path]) => restore(Path::new(path), None),
         ("restore", ["restore", path, "--auth-stdin", ip]) => restore(Path::new(path), Some(ip)),
         ("help", _) | ("--help", _) => Ok(
             json!({"version":env!("CARGO_PKG_VERSION"),"commands":["status [--deep]","tree","inspect <id>","diagnose [id]",
             "route <direct-auto|direct-hysteria2|direct-vless|warp-auto|warp-hysteria2|warp-vless>",
              "wsl route <same>","wsl tun <on|off|status|diagnose>","wsl tun dns setup (one-time native Ubuntu setup)","wsl sync (offline attach)","start","stop","restart","recover check (read-only)","recover (guarded one-shot restart)","configure --stdin",
-            "backup export <external-directory>","backup verify <directory>","restore <external-directory>","restore <directory> --auth-stdin <verified-public-ipv4> (trusted child)",
+            "backup export <external-directory>","backup verify <directory>","restore <external-directory>","restore <directory> --auth-stdin <verified-public-ipv4> (trusted child)","restore verify <directory> <verified-public-ipv4>",
              "windows-mode <normal|selected|all|status>",
              "tun <status|on|off>","selected-apps <status|on|off|add EXE|remove EXE>",
             "app <list|running|status|EXE vm|EXE direct|diagnose EXE>",

@@ -46,7 +46,7 @@ fn public_key(private: &str) -> Result<String, &'static str> {
     Ok(URL_SAFE_NO_PAD.encode(MontgomeryPoint::mul_base_clamped(raw).to_bytes()))
 }
 
-fn public_ipv4(raw: &str) -> Result<Ipv4Addr, &'static str> {
+pub fn public_ipv4(raw: &str) -> Result<Ipv4Addr, &'static str> {
     let ip: Ipv4Addr = raw.parse().map_err(|_| "VM_IPV4_INVALID")?;
     let [a, b, c, d] = ip.octets();
     if ip.to_string() != raw

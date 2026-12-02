@@ -27,7 +27,7 @@ def check(value, code):
 def cmd(*args, data=None, fail=None):
     # The fixture producer uses Python; installed children get native-only PATH.
     env = os.environ.copy()
-    system = Path(env["SystemRoot"]) / "System32"
+    system = Path(env["SYSTEMROOT"]) / "System32"
     env["PATH"] = os.pathsep.join(map(str, (system, system / "WindowsPowerShell" / "v1.0")))
     for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
         env.pop(name, None)
@@ -114,6 +114,9 @@ def main():
             fail="VM_IPV4_INVALID")
         check(not CONFIG.exists() and not TUN.exists(), "INVALID_ENDPOINT_CREATED_STATE")
         result = cmd(*args, "8.8.8.8", data=json.dumps(auth).encode())
+        checked = cmd("restore", "verify", str(path), "8.8.8.8")
+        check(checked["native_check"] == "PASS", "FRESH_RESTORE_READBACK_FAILED")
+        cmd("restore", "verify", str(path), "1.1.1.1", fail="RESTORE_NATIVE_READBACK_MISMATCH")
         check(config() == native, "NATIVE_RENDERER_PARITY_FAILED")
         check(result["managed_tun_saved"] is True
               and result["managed_tun_restored"] is False
