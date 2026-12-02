@@ -1,0 +1,93 @@
+name: Publish INTERNET v0.2.8
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-windows.yml']
+  workflow_run:
+    workflows: ['S2 Windows candidate']
+    branches: [main]
+    types: [completed]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: internet-v028-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'iamaman11/internet' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.id == 46852429687)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: d9b17eafb26982ef10e231b551ab9b41cbc23cd2
+      SOURCE_RUN: '46852429687'
+      TAG: v0.2.8
+    steps:
+      - name: Gate exact successful main artifact
+        id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN" > run.json
+          jq -e --arg sha "$SOURCE_SHA" '.head_sha == $sha and .head_branch == "main" and .event == "push" and .name == "S2 Windows candidate"' run.json >/dev/null
+          if [[ $(jq -r .status run.json) != completed ]]; then
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+            echo 'SOURCE_CI_PENDING; completion event will evaluate the same gate.'
+            exit 0
+          fi
+          jq -e '.conclusion == "success"' run.json >/dev/null
+          gh api "repos/$GH_REPO/compare/$SOURCE_SHA...main" | jq -e '.status == "identical" or .status == "ahead"' >/dev/null
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
+      - name: Verify and publish the exact tested package
+        if: steps.gate.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          gh run download "$SOURCE_RUN" --name internet-s2-windows-candidate --dir release
+          cd release
+          test -f internet-windows-x64.zip && test -f install.ps1 && test -f release-receipt.json
+          jq -e --arg sha "$SOURCE_SHA" --arg run "$SOURCE_RUN" --arg version "${TAG#v}" '.schema == "internet-release-receipt-v1" and .source_commit == $sha and (.run_id|tostring) == $run and .version == $version' release-receipt.json >/dev/null
+          for pair in 'internet-windows-x64.zip package_sha256' 'install.ps1 installer_sha256'; do
+            read -r file key <<< "$pair"
+            expected=$(jq -er --arg key "$key" '.[$key] | ascii_downcase | select(test("^[a-f0-9]{64}$"))' release-receipt.json)
+            printf '%s  %s\n' "$expected" "$file" | sha256sum --check
+          done
+          unzip -p internet-windows-x64.zip manifest.json | jq -e --arg sha "$SOURCE_SHA" --arg version "${TAG#v}" '.source_commit == $sha and .version == $version' >/dev/null
+          fetch_release() {
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" | jq -s --arg tag "$TAG" 'add | map(select(.tag_name == $tag)) | if length == 1 then .[0] elif length == 0 then null else error("duplicate releases") end'
+          }
+          verify_assets() {
+            for file in internet-windows-x64.zip install.ps1 release-receipt.json; do
+              digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+              size=$(stat -c%s "$file")
+              jq -e --arg name "$file" --arg digest "$digest" --argjson size "$size" '[.assets[] | select(.name == $name)] | length == 1 and .[0].digest == $digest and .[0].size == $size and .[0].state == "uploaded"' release.json >/dev/null
+            done
+          }
+          fetch_release > release.json
+          if [[ $(jq -r 'type' release.json) != null ]]; then
+            jq -e --arg sha "$SOURCE_SHA" '.draft == false and .prerelease == false and .target_commitish == $sha' release.json >/dev/null
+            verify_assets
+            echo 'RELEASE_ALREADY_VERIFIED=PASS'
+          else
+            refs=$(git ls-remote --tags "https://github.com/$GH_REPO.git" "refs/tags/$TAG" "refs/tags/$TAG^{}")
+            test -z "$refs"
+            printf 'Native Windows installer and restore through the existing Vault. No Python or Ubuntu runtime.\n\nSource: %s\nVerified main CI: https://github.com/%s/actions/runs/%s\nPhysical Windows/Vault/HTTPS acceptance remains open in issue #8.\n' "$SOURCE_SHA" "$GH_REPO" "$SOURCE_RUN" > notes.md
+            gh release create "$TAG" internet-windows-x64.zip install.ps1 release-receipt.json --target "$SOURCE_SHA" --title "INTERNET $TAG" --notes-file notes.md --draft
+            fetch_release > release.json
+            jq -e --arg sha "$SOURCE_SHA" '.draft == true and .prerelease == false and .target_commitish == $sha' release.json >/dev/null
+            verify_assets
+            gh release edit "$TAG" --draft=false --latest
+          fi
+          fetch_release > release.json
+          jq -e --arg sha "$SOURCE_SHA" '.draft == false and .prerelease == false and .target_commitish == $sha' release.json >/dev/null
+          verify_assets
+          refs=$(git ls-remote --tags "https://github.com/$GH_REPO.git" "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          printf '%s\n' "$refs" | awk -v sha="$SOURCE_SHA" '$1 == sha { found=1 } END { exit !found }'
+          gh api "repos/$GH_REPO/releases/latest" | jq -e --arg tag "$TAG" '.tag_name == $tag' >/dev/null
+          echo 'STABLE_RELEASE_VERIFIED=PASS'
