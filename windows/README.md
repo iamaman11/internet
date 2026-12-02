@@ -45,7 +45,9 @@ Before installation, obtain the current IPv4 by authenticated Vultr readback of
 the exact VM identity above; pass it as the non-secret VmIpv4 parameter. Do not
 reuse a historical IP or infer the provider identity from DNS. The actual
 native Vault child invocation and HTTPS egress remain physical acceptance
-checks; CI only uses disposable synthetic auth.
+checks. CI uses a separate disposable contract double (not distributed) to
+test the exact Vault argv, unavailable/locked/foreign record, false success,
+native child stdin and independent readback of all 23 canonical apps.
 
 ## Moving to a fresh Windows installation
 

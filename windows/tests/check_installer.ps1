@@ -165,7 +165,7 @@ try {
     'NATIVE_TASK_RECOVERY_UPGRADE=PASS'
 
     # Real stopped-restore test only on disposable CI Windows with fake auth.
-    & python (Join-Path $PSScriptRoot 'check_restore.py')
+    & python (Join-Path $PSScriptRoot 'check_restore.py') $PackagePath
     if ($LASTEXITCODE -ne 0) { throw 'U2_STOPPED_RESTORE_CI_FAILED' }
     $settings=Join-Path $stage 'existing-config-fixture'
     & $exe backup export $settings --json | Out-Null
