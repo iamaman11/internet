@@ -1,5 +1,5 @@
 //! One native sing-box JSON is the configuration owner. No second selector DB.
-use crate::model::{ROUTES, Route, Target};
+use crate::model::{NativeReadFailure, ROUTES, Route, Target};
 use serde_json::Value;
 use std::{
     fs,
@@ -246,7 +246,7 @@ fn with_wsl_listen(original: &Value, address: std::net::Ipv4Addr) -> Result<Valu
     Ok(next)
 }
 pub fn read(path: &Path) -> Result<Value, &'static str> {
-    let raw = fs::read(path).map_err(|_| "CONFIG_NOT_CONFIGURED")?;
+    let raw = fs::read(path).map_err(|e| NativeReadFailure::from_io(&e).config_code())?;
     let parsed: Value = serde_json::from_slice(&raw).map_err(|_| "CONFIG_JSON_INVALID")?;
     validate(&parsed)?;
     Ok(parsed)
@@ -379,6 +379,23 @@ mod tests {
         let mut bad = next.clone();
         bad["inbounds"][1].as_object_mut().unwrap().remove("users");
         assert_eq!(validate(&bad), Err("CONFIG_WSL_AUTH_REQUIRED"));
+    }
+    #[test]
+    fn missing_and_malformed_config_readback_are_distinct() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "internet-config-read-{}-{suffix}.json",
+            std::process::id()
+        ));
+        assert_eq!(read(&path).unwrap_err(), "CONFIG_NOT_CONFIGURED");
+        std::fs::write(&path, b"{invalid").unwrap();
+        assert_eq!(read(&path).unwrap_err(), "CONFIG_JSON_INVALID");
+        std::fs::write(&path, serde_json::to_vec(&fixture()).unwrap()).unwrap();
+        assert_eq!(read(&path), Ok(fixture()));
+        std::fs::remove_file(&path).unwrap();
     }
     #[test]
     fn dead_wsl_listener_falls_back_only_to_safe_loopback() {
@@ -526,6 +543,42 @@ mod tests {
         };
         let with_wg = wsl_tun::render(&base, &options).unwrap();
         assert!(validate(&with_wg).is_ok());
+        let new_guest: std::net::Ipv4Addr = "172.17.160.95".parse().unwrap();
+        let rebound = wsl_tun::rebind_guest(&with_wg, new_guest, key, key).unwrap();
+        assert_eq!(
+            rebound["endpoints"][0]["peers"][0]["address"],
+            "172.17.160.95"
+        );
+        let mut peer_only = with_wg.clone();
+        peer_only["endpoints"][0]["peers"][0]["address"] = serde_json::json!("172.17.160.95");
+        assert_eq!(rebound, peer_only, "only the owned peer address may change");
+        assert_eq!(
+            wsl_tun::rebind_guest(&rebound, new_guest, key, key).unwrap(),
+            rebound,
+            "offline sync must be idempotent"
+        );
+        assert_eq!(
+            wsl_tun::rebind_guest(
+                &with_wg,
+                new_guest,
+                "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+                key
+            ),
+            Err("WSL_WG_REBIND_IDENTITY_MISMATCH")
+        );
+        assert_eq!(
+            wsl_tun::rebind_guest(
+                &with_wg,
+                new_guest,
+                key,
+                "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+            ),
+            Err("WSL_WG_REBIND_IDENTITY_MISMATCH")
+        );
+        assert_eq!(
+            wsl_tun::rebind_guest(&base, new_guest, key, key),
+            Err("WSL_WG_ENDPOINT_NOT_CONFIGURED")
+        );
         assert_eq!(wsl_tun::remove(&with_wg).unwrap(), base);
         assert_eq!(
             wsl_tun::render(&with_wg, &options).unwrap_err(),
