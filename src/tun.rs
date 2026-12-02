@@ -341,9 +341,7 @@ pub fn validate_native(c: &Value, on: bool) -> Result<(), &'static str> {
     {
         return Err("TUN_INBOUND_UNSAFE");
     }
-    let addresses = addresses
-        .as_array()
-        .ok_or("TUN_ROUTE_EXCLUSION_INVALID")?;
+    let addresses = addresses.as_array().ok_or("TUN_ROUTE_EXCLUSION_INVALID")?;
     // Read legacy v0.2.8 owned configs with extra IPv4 exclusions so they
     // can be disabled or re-rendered. New configs emit only the upstream VM.
     if addresses.is_empty() || addresses.len() > 9 {
